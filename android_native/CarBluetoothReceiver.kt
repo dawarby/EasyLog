@@ -15,6 +15,7 @@ import android.util.Log
  * Completely independent of Tasker or any third-party app.
  *
  * Triggered automatically when the phone pairs with the car's hands-free/A2DP audio system.
+ * Hands-off, in-pocket UX: Starts the foreground location service immediately without physical unlock.
  */
 class CarBluetoothReceiver : BroadcastReceiver() {
 
@@ -52,7 +53,7 @@ class CarBluetoothReceiver : BroadcastReceiver() {
         val configuredCarName = prefs.getString(KEY_PAIRED_CAR_NAME, "")?.trim()
         val isPassengerMode = prefs.getBoolean(KEY_PASSENGER_MODE, false)
 
-        Log.d(TAG, "Bluetooth Action: $action on device: $deviceName")
+        Log.d(TAG, "Bluetooth Action: $action on device: $deviceName ($deviceAddress)")
 
         // Check Passenger Mode Protection
         if (isPassengerMode) {
@@ -62,9 +63,10 @@ class CarBluetoothReceiver : BroadcastReceiver() {
 
         // If a specific car name is configured, ensure this device matches (or ignore case/partial match)
         if (!configuredCarName.isNullOrEmpty()) {
-            val matches = deviceName.contains(configuredCarName, ignoreCase = true)
+            val matches = deviceName.contains(configuredCarName, ignoreCase = true) ||
+                          (deviceAddress.isNotEmpty() && deviceAddress.equals(configuredCarName, ignoreCase = true))
             if (!matches) {
-                Log.d(TAG, "Connected device '$deviceName' does not match configured car '$configuredCarName'. Skipping.")
+                Log.d(TAG, "Connected device '$deviceName' ($deviceAddress) does not match configured car '$configuredCarName'. Skipping.")
                 return
             }
         }
@@ -72,11 +74,19 @@ class CarBluetoothReceiver : BroadcastReceiver() {
         when (action) {
             BluetoothDevice.ACTION_ACL_CONNECTED -> {
                 Log.i(TAG, "🚗 Car Bluetooth Connected! Starting GPS Drive Service...")
-                
-                // Start the GPS Foreground Tracking Service
+
+                prefs.edit()
+                    .putBoolean("is_bluetooth_connected", true)
+                    .putString("last_connected_device_name", deviceName)
+                    .putString("last_connected_device_mac", deviceAddress)
+                    .putLong("last_connected_time", System.currentTimeMillis())
+                    .apply()
+
+                // Start the GPS Foreground Tracking Service immediately
                 val serviceIntent = Intent(context, EasyLogTrackingService::class.java).apply {
                     this.action = EasyLogTrackingService.ACTION_START_TRACKING
                     putExtra(EasyLogTrackingService.EXTRA_DEVICE_NAME, deviceName)
+                    putExtra(EasyLogTrackingService.EXTRA_DEVICE_MAC, deviceAddress)
                     putExtra(EasyLogTrackingService.EXTRA_VEHICLE_REGO, prefs.getString(KEY_VEHICLE_REGO, "MY-CAR"))
                 }
 
@@ -86,24 +96,47 @@ class CarBluetoothReceiver : BroadcastReceiver() {
                     context.startService(serviceIntent)
                 }
 
-                // If MainActivity is active in foreground/background, dispatch JS event directly
-                MainActivity.instance?.runOnUiThread {
-                    MainActivity.instance?.notifyJsBluetoothConnected(deviceName, deviceAddress)
+                // If MainActivity is in memory, notify WebView directly
+                if (MainActivity.instance != null) {
+                    MainActivity.instance?.runOnUiThread {
+                        MainActivity.instance?.notifyJsBluetoothConnected(deviceName, deviceAddress)
+                    }
+                } else {
+                    // Launch MainActivity with flags allowing wake from lockscreen
+                    val launchIntent = Intent(context, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        putExtra("action", "bluetooth_start")
+                        putExtra("device", deviceName)
+                        putExtra("macAddress", deviceAddress)
+                    }
+                    try {
+                        context.startActivity(launchIntent)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not start MainActivity from receiver (OS restricted in background; service is running)", e)
+                    }
                 }
             }
 
             BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
-                Log.i(TAG, "🛑 Car Bluetooth Disconnected! Ending drive...")
+                Log.i(TAG, "🛑 Car Bluetooth link dropped (engine crank or car stopped). Requesting graceful stop with 35s reconnect grace period...")
 
-                // Stop the GPS Foreground Tracking Service
+                prefs.edit()
+                    .putBoolean("is_bluetooth_connected", false)
+                    .putLong("last_disconnected_time", System.currentTimeMillis())
+                    .apply()
+
+                // Request graceful stop from EasyLogTrackingService (handles 35s engine-crank grace window)
                 val serviceIntent = Intent(context, EasyLogTrackingService::class.java).apply {
                     this.action = EasyLogTrackingService.ACTION_STOP_TRACKING
                 }
                 context.startService(serviceIntent)
 
-                // If MainActivity is running, trigger JS end trip
-                MainActivity.instance?.runOnUiThread {
-                    MainActivity.instance?.notifyJsBluetoothDisconnected()
+                // If EasyLogTrackingService is not running (e.g. tracking purely in browser/PWA inside MainActivity),
+                // pass disconnect to MainActivity's JS bridge which also applies reconnect grace period
+                if (!EasyLogTrackingService.isTrackingActive) {
+                    MainActivity.instance?.runOnUiThread {
+                        MainActivity.instance?.notifyJsBluetoothDisconnected()
+                    }
                 }
             }
         }

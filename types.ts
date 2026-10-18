@@ -59,6 +59,7 @@ export interface BluetoothConfig {
   vehicleReg: string;
   defaultTripType: 'work' | 'personal';
   autoEndTrip: boolean;
+  disconnectGracePeriodSeconds?: number; // Grace period (default 25s) to ignore brief disconnects during engine crank
   vehicleMappings?: VehicleBluetoothMapping[];
 }
 
@@ -82,6 +83,36 @@ export interface HomeWorkConfig {
   work: SavedLocation;
   autoDetectHomeAsPersonal: boolean;
   autoDetectWorkAsBusiness: boolean;
+  itinerantWorkerMode?: boolean; // When true, itinerant/mobile workers can claim travel to/from home without auto-forcing to personal
+}
+
+export interface TripReason {
+  id: string;
+  label: string;
+  isEnabled: boolean; // Ticked to include in easy-select quick chips
+  isCustom?: boolean;
+  category?: string;
+}
+
+export type WorkProfileType = 
+  | 'disability_support' 
+  | 'aged_care' 
+  | 'allied_health' 
+  | 'trades' 
+  | 'delivery' 
+  | 'sales_consulting' 
+  | 'general';
+
+export interface WorkProfileConfig {
+  profileType: WorkProfileType;
+  reasons: TripReason[];
+  itinerantWorkerMode?: boolean;
+}
+
+export interface GpsCalibrationConfig {
+  filterJitter: boolean;
+  minMovementThresholdMeters: number; // minimum distance displacement to filter stationary GPS jitter
+  distanceMultiplier: number; // calibration factor (e.g., 1.00, adjustable 0.85 - 1.15 to match physical cluster)
 }
 
 export interface Backup {

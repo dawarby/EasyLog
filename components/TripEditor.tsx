@@ -1,7 +1,32 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Trip } from '../types';
-import { X, Save, Trash2, Hash, Briefcase, FileText, AlertCircle, Lock, User, Car, Image as ImageIcon, Upload, Sparkles, Check, MapPin } from 'lucide-react';
+import { 
+  X, 
+  Save, 
+  Trash2, 
+  Hash, 
+  Briefcase, 
+  FileText, 
+  AlertCircle, 
+  Lock, 
+  User, 
+  Car, 
+  Image as ImageIcon, 
+  Upload, 
+  Sparkles, 
+  Check, 
+  MapPin, 
+  Gauge,
+  RotateCcw,
+  Search,
+  Home,
+  Loader2
+} from 'lucide-react';
 import { predictTripTag, TripPrediction } from '../services/predictiveTaggingService';
+import { getEnabledTripReasons } from '../services/tripReasonsService';
+import { reverseGeocode, isPlaceholderAddress } from '../services/gpsService';
+import { getStoredHomeWorkConfig } from '../services/locationConfigService';
+import { AddressChooserModal } from './AddressChooserModal';
 
 interface TripEditorProps {
   isOpen: boolean;
@@ -76,6 +101,11 @@ export const TripEditor: React.FC<TripEditorProps> = ({
   const [registrationNumber, setRegistrationNumber] = useState('');
   const [startAddress, setStartAddress] = useState('');
   const [endAddress, setEndAddress] = useState('');
+  const [startCoords, setStartCoords] = useState<{ latitude: number; longitude: number } | null>(null);
+  const [endCoords, setEndCoords] = useState<{ latitude: number; longitude: number } | null>(null);
+  const [addressChooserTarget, setAddressChooserTarget] = useState<'start' | 'end' | null>(null);
+  const [isReLookingUpStart, setIsReLookingUpStart] = useState(false);
+  const [isReLookingUpEnd, setIsReLookingUpEnd] = useState(false);
   const [isCommitted, setIsCommitted] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -83,6 +113,7 @@ export const TripEditor: React.FC<TripEditorProps> = ({
   const [prediction, setPrediction] = useState<TripPrediction | null>(null);
   const [isPredicting, setIsPredicting] = useState<boolean>(false);
   const [appliedPrediction, setAppliedPrediction] = useState<boolean>(false);
+  const [quickReasons, setQuickReasons] = useState(() => getEnabledTripReasons());
 
   // File Input Refs
   const startFileRef = useRef<HTMLInputElement>(null);
@@ -93,8 +124,11 @@ export const TripEditor: React.FC<TripEditorProps> = ({
   const [deletePin, setDeletePin] = useState('');
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
+  const homeWorkConfig = getStoredHomeWorkConfig();
+
   useEffect(() => {
     if (isOpen) {
+      setQuickReasons(getEnabledTripReasons());
       if (initialTrip) {
         setClientName(initialTrip.clientName || '');
         setStartOdo(initialTrip.start.value.toString());
@@ -110,6 +144,15 @@ export const TripEditor: React.FC<TripEditorProps> = ({
         setRegistrationNumber(initialTrip.registrationNumber || '');
         setStartAddress(initialTrip.startLocation?.address || initialTrip.start?.location?.address || '');
         setEndAddress(initialTrip.endLocation?.address || initialTrip.end?.location?.address || '');
+
+        const sLat = initialTrip.startLocation?.latitude || initialTrip.start?.location?.latitude;
+        const sLon = initialTrip.startLocation?.longitude || initialTrip.start?.location?.longitude;
+        setStartCoords(sLat && sLon ? { latitude: sLat, longitude: sLon } : null);
+
+        const eLat = initialTrip.endLocation?.latitude || initialTrip.end?.location?.latitude;
+        const eLon = initialTrip.endLocation?.longitude || initialTrip.end?.location?.longitude;
+        setEndCoords(eLat && eLon ? { latitude: eLat, longitude: eLon } : null);
+
         setIsCommitted(initialTrip.verificationStatus !== 'pending');
       } else {
         // New trip defaults
@@ -127,6 +170,8 @@ export const TripEditor: React.FC<TripEditorProps> = ({
         setRegistrationNumber(vehicles.length === 1 ? vehicles[0] : '');
         setStartAddress('');
         setEndAddress('');
+        setStartCoords(null);
+        setEndCoords(null);
         setIsCommitted(true);
       }
       setError(null);
@@ -135,8 +180,37 @@ export const TripEditor: React.FC<TripEditorProps> = ({
       setDeleteError(null);
       setPrediction(null);
       setAppliedPrediction(false);
+      setAddressChooserTarget(null);
+      setIsReLookingUpStart(false);
+      setIsReLookingUpEnd(false);
     }
   }, [isOpen, initialTrip, vehicles]);
+
+  const handleReLookupStartCoords = async () => {
+    if (!startCoords || (!startCoords.latitude && !startCoords.longitude)) return;
+    setIsReLookingUpStart(true);
+    try {
+      const addr = await reverseGeocode(startCoords.latitude, startCoords.longitude, true);
+      if (addr && !isPlaceholderAddress(addr) && !addr.includes('°')) {
+        setStartAddress(addr);
+      }
+    } finally {
+      setIsReLookingUpStart(false);
+    }
+  };
+
+  const handleReLookupEndCoords = async () => {
+    if (!endCoords || (!endCoords.latitude && !endCoords.longitude)) return;
+    setIsReLookingUpEnd(true);
+    try {
+      const addr = await reverseGeocode(endCoords.latitude, endCoords.longitude, true);
+      if (addr && !isPlaceholderAddress(addr) && !addr.includes('°')) {
+        setEndAddress(addr);
+      }
+    } finally {
+      setIsReLookingUpEnd(false);
+    }
+  };
 
   const handlePredictTags = async () => {
     setIsPredicting(true);
@@ -251,7 +325,7 @@ export const TripEditor: React.FC<TripEditorProps> = ({
         imageUrl: endImage,
         location: resolvedEndLocation || initialTrip?.end?.location
       } : undefined,
-      distance: endVal ? (endVal - startVal) : undefined,
+      distance: initialTrip?.isCalibration ? 0 : (endVal ? (endVal - startVal) : undefined),
       clientName: clientName,
       notes: notes,
       tripType: tripType,
@@ -260,7 +334,10 @@ export const TripEditor: React.FC<TripEditorProps> = ({
       startLocation: resolvedStartLocation,
       endLocation: resolvedEndLocation,
       routeCoordinates: initialTrip?.routeCoordinates,
-      triggerSource: initialTrip?.triggerSource
+      triggerSource: initialTrip?.triggerSource,
+      isCalibration: initialTrip?.isCalibration,
+      calibrationDrift: initialTrip?.calibrationDrift,
+      calibrationReason: initialTrip?.calibrationReason
     };
 
     onSave(tripData);
@@ -309,6 +386,19 @@ export const TripEditor: React.FC<TripEditorProps> = ({
             <div className="bg-red-50 text-red-600 px-4 py-3 rounded-lg text-sm flex items-center">
               <AlertCircle size={16} className="mr-2" />
               {error}
+            </div>
+          )}
+
+          {/* Odometer Calibration Baseline Protection Notice */}
+          {initialTrip?.isCalibration && (
+            <div className="bg-purple-50 border border-purple-200 rounded-xl p-3.5 flex items-start space-x-2.5 text-xs text-purple-900 shadow-2xs">
+              <Gauge size={18} className="text-purple-600 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-bold block text-sm text-purple-950">ATO Odometer Baseline Calibration</span>
+                <p className="text-purple-800 text-[11px] mt-0.5 leading-relaxed">
+                  This record is an odometer baseline alignment checkpoint and is <strong>kept strictly separate from driving travel distance</strong> (0 {distanceUnit} counted towards travel) so your business percentage is 100% accurate.
+                </p>
+              </div>
             </div>
           )}
 
@@ -521,18 +611,233 @@ export const TripEditor: React.FC<TripEditorProps> = ({
             </div>
           </div>
 
+          {/* Route Addresses: Start & Destination with Choose and Re-lookup */}
+          <div className="bg-gray-50/80 border border-gray-200/90 rounded-2xl p-4 space-y-3.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-gray-700 uppercase tracking-wider flex items-center">
+                <MapPin size={14} className="mr-1.5 text-indigo-600" />
+                Route Addresses & GPS Coordinates
+              </span>
+              <span className="text-[10px] text-gray-400">
+                Choose or re-look-up addresses
+              </span>
+            </div>
+
+            {/* Start Address */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-bold text-gray-700 flex items-center">
+                  <div className="w-2.5 h-2.5 rounded-full bg-emerald-500 mr-1.5 shrink-0" />
+                  Start Address
+                </label>
+                {startCoords && (
+                  <span className="font-mono text-[10px] text-gray-500 bg-white px-1.5 py-0.5 rounded border border-gray-200">
+                    GPS: {startCoords.latitude.toFixed(4)}, {startCoords.longitude.toFixed(4)}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  value={startAddress}
+                  onChange={(e) => setStartAddress(e.target.value)}
+                  placeholder="e.g. 12 Smith St, Parramatta or Home"
+                  className="flex-1 px-3 py-2 border border-gray-300 rounded-xl bg-white text-gray-900 focus:ring-2 focus:ring-emerald-500 outline-none text-xs"
+                  disabled={isDeleteMode}
+                />
+                <button
+                  type="button"
+                  onClick={() => setAddressChooserTarget('start')}
+                  className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold rounded-xl text-xs border border-indigo-200 transition flex items-center space-x-1 shrink-0"
+                  title="Search or choose start address"
+                >
+                  <Search size={13} />
+                  <span>Choose</span>
+                </button>
+                {startCoords && (
+                  <button
+                    type="button"
+                    onClick={handleReLookupStartCoords}
+                    disabled={isReLookingUpStart}
+                    className="px-3 py-2 bg-white hover:bg-gray-100 text-gray-700 font-bold rounded-xl text-xs border border-gray-300 transition flex items-center space-x-1 shrink-0"
+                    title="Re-query reverse geocoding from saved GPS coordinates"
+                  >
+                    {isReLookingUpStart ? (
+                      <Loader2 size={13} className="animate-spin text-indigo-600" />
+                    ) : (
+                      <RotateCcw size={13} className="text-indigo-600" />
+                    )}
+                    <span className="hidden sm:inline">Re-lookup</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Quick Presets */}
+              <div className="flex items-center space-x-1.5 pt-0.5">
+                <span className="text-[10px] text-gray-400">Quick:</span>
+                {homeWorkConfig.home?.address && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStartAddress(homeWorkConfig.home.address);
+                      if (homeWorkConfig.home.latitude && homeWorkConfig.home.longitude) {
+                        setStartCoords({ latitude: homeWorkConfig.home.latitude, longitude: homeWorkConfig.home.longitude });
+                      }
+                    }}
+                    className="px-2 py-0.5 bg-white hover:bg-emerald-50 text-[10px] font-semibold text-emerald-800 border border-emerald-200 rounded-md transition"
+                  >
+                    🏠 Home
+                  </button>
+                )}
+                {homeWorkConfig.work?.address && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStartAddress(homeWorkConfig.work.address);
+                      if (homeWorkConfig.work.latitude && homeWorkConfig.work.longitude) {
+                        setStartCoords({ latitude: homeWorkConfig.work.latitude, longitude: homeWorkConfig.work.longitude });
+                      }
+                    }}
+                    className="px-2 py-0.5 bg-white hover:bg-blue-50 text-[10px] font-semibold text-blue-800 border border-blue-200 rounded-md transition"
+                  >
+                    🏢 Work
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Destination / End Address */}
+            <div className="space-y-1.5 pt-1 border-t border-gray-200/60">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-bold text-gray-700 flex items-center">
+                  <div className="w-2.5 h-2.5 rounded-full bg-rose-500 mr-1.5 shrink-0" />
+                  Destination / End Address
+                </label>
+                {endCoords && (
+                  <span className="font-mono text-[10px] text-gray-500 bg-white px-1.5 py-0.5 rounded border border-gray-200">
+                    GPS: {endCoords.latitude.toFixed(4)}, {endCoords.longitude.toFixed(4)}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  value={endAddress}
+                  onChange={(e) => setEndAddress(e.target.value)}
+                  placeholder="e.g. 88 George St, Sydney or Client Site"
+                  className="flex-1 px-3 py-2 border border-gray-300 rounded-xl bg-white text-gray-900 focus:ring-2 focus:ring-rose-500 outline-none text-xs"
+                  disabled={isDeleteMode}
+                />
+                <button
+                  type="button"
+                  onClick={() => setAddressChooserTarget('end')}
+                  className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold rounded-xl text-xs border border-indigo-200 transition flex items-center space-x-1 shrink-0"
+                  title="Search or choose destination address"
+                >
+                  <Search size={13} />
+                  <span>Choose</span>
+                </button>
+                {endCoords && (
+                  <button
+                    type="button"
+                    onClick={handleReLookupEndCoords}
+                    disabled={isReLookingUpEnd}
+                    className="px-3 py-2 bg-white hover:bg-gray-100 text-gray-700 font-bold rounded-xl text-xs border border-gray-300 transition flex items-center space-x-1 shrink-0"
+                    title="Re-query reverse geocoding from saved GPS coordinates"
+                  >
+                    {isReLookingUpEnd ? (
+                      <Loader2 size={13} className="animate-spin text-indigo-600" />
+                    ) : (
+                      <RotateCcw size={13} className="text-indigo-600" />
+                    )}
+                    <span className="hidden sm:inline">Re-lookup</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Quick Presets */}
+              <div className="flex items-center space-x-1.5 pt-0.5">
+                <span className="text-[10px] text-gray-400">Quick:</span>
+                {homeWorkConfig.home?.address && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEndAddress(homeWorkConfig.home.address);
+                      if (homeWorkConfig.home.latitude && homeWorkConfig.home.longitude) {
+                        setEndCoords({ latitude: homeWorkConfig.home.latitude, longitude: homeWorkConfig.home.longitude });
+                      }
+                    }}
+                    className="px-2 py-0.5 bg-white hover:bg-emerald-50 text-[10px] font-semibold text-emerald-800 border border-emerald-200 rounded-md transition"
+                  >
+                    🏠 Home
+                  </button>
+                )}
+                {homeWorkConfig.work?.address && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEndAddress(homeWorkConfig.work.address);
+                      if (homeWorkConfig.work.latitude && homeWorkConfig.work.longitude) {
+                        setEndCoords({ latitude: homeWorkConfig.work.latitude, longitude: homeWorkConfig.work.longitude });
+                      }
+                    }}
+                    className="px-2 py-0.5 bg-white hover:bg-blue-50 text-[10px] font-semibold text-blue-800 border border-blue-200 rounded-md transition"
+                  >
+                    🏢 Work
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
           {/* Notes / Reason */}
-          <div className="space-y-1">
-            <label className="text-sm font-semibold text-gray-700 flex items-center">
-              <FileText size={14} className="mr-1.5 text-gray-400" />
-              Reason for Journey <span className="text-xs font-normal text-gray-500 ml-1">(Required for ATO)</span>
+          <div className="space-y-1.5">
+            <label className="text-sm font-semibold text-gray-700 flex items-center justify-between">
+              <span className="flex items-center">
+                <FileText size={14} className="mr-1.5 text-gray-400" />
+                Reason for Journey <span className="text-xs font-normal text-gray-500 ml-1">(Required for ATO)</span>
+              </span>
+              {quickReasons.length > 0 && (
+                <span className="text-[10px] font-bold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-full">
+                  Quick Select Below
+                </span>
+              )}
             </label>
+
+            {/* Easy-Select Quick Reasons Chips */}
+            {quickReasons.length > 0 && (
+              <div className="bg-gray-50 border border-gray-200/80 rounded-xl p-2.5 space-y-1.5">
+                <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">
+                  Tap to set recommended reason:
+                </span>
+                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pr-0.5">
+                  {quickReasons.map(r => (
+                    <button
+                      key={r.id}
+                      type="button"
+                      onClick={() => setNotes(r.label)}
+                      disabled={isDeleteMode}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-medium transition text-left border ${
+                        notes === r.label
+                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs font-bold'
+                          : 'bg-white hover:bg-indigo-50 text-gray-700 hover:text-indigo-900 border-gray-200'
+                      }`}
+                    >
+                      {r.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <textarea
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
-              rows={3}
-              placeholder="e.g. Client Meeting with XYZ, Site Inspection, Stock Pickup"
-              className="w-full px-4 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none resize-none"
+              rows={2}
+              placeholder="e.g. Client Community Access, Medical Appointment Transport"
+              className="w-full px-4 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none resize-none text-xs"
               disabled={isDeleteMode}
             />
           </div>
@@ -635,6 +940,33 @@ export const TripEditor: React.FC<TripEditorProps> = ({
           )}
         </div>
       </div>
+
+      {/* Address Chooser Modal */}
+      {addressChooserTarget && (
+        <AddressChooserModal
+          isOpen={!!addressChooserTarget}
+          onClose={() => setAddressChooserTarget(null)}
+          title={addressChooserTarget === 'start' ? 'Choose Start Address' : 'Choose Destination Address'}
+          targetType={addressChooserTarget}
+          currentAddress={addressChooserTarget === 'start' ? startAddress : endAddress}
+          coordinates={addressChooserTarget === 'start' ? startCoords : endCoords}
+          startAddress={startAddress}
+          endAddress={endAddress}
+          startCoordinates={startCoords}
+          endCoordinates={endCoords}
+          allTrips={allTrips}
+          onSelectAddress={(addr, newCoords, target) => {
+            const actualTarget = target || addressChooserTarget;
+            if (actualTarget === 'start') {
+              setStartAddress(addr);
+              if (newCoords) setStartCoords(newCoords);
+            } else {
+              setEndAddress(addr);
+              if (newCoords) setEndCoords(newCoords);
+            }
+          }}
+        />
+      )}
     </div>
   );
 };

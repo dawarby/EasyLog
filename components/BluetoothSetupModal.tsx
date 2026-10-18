@@ -45,8 +45,10 @@ import {
   isNativeAndroidApp,
   simulateNativeBluetoothEvent,
   requestWebBluetoothDevice,
-  COMMON_CAR_BLUETOOTH_PRESETS,
-  BluetoothDevicePreset,
+  getPairedBluetoothDevices,
+  getActiveConnectedBluetoothDevice,
+  rememberPairedDevice,
+  PairedDeviceInfo,
   formatMacAddressInput,
   normalizeMacAddress,
   isValidMacAddress,
@@ -121,8 +123,10 @@ export const BluetoothSetupModal: React.FC<BluetoothSetupModalProps> = ({
 
   // Device search & scanner states
   const [deviceSearchQuery, setDeviceSearchQuery] = useState<string>('');
-  const [selectedDeviceCategory, setSelectedDeviceCategory] = useState<string>('All');
   const [isScanningBluetooth, setIsScanningBluetooth] = useState<boolean>(false);
+  const [pairedDevices, setPairedDevices] = useState<PairedDeviceInfo[]>([]);
+  const [activeConnectedDevice, setActiveConnectedDevice] = useState<{ name: string; macAddress: string } | null>(null);
+  const [isLoadingPaired, setIsLoadingPaired] = useState<boolean>(false);
   const [discoveredDevices, setDiscoveredDevices] = useState<{
     id: string;
     name: string;
@@ -137,11 +141,70 @@ export const BluetoothSetupModal: React.FC<BluetoothSetupModalProps> = ({
   const [editingMacVehicle, setEditingMacVehicle] = useState<string | null>(null);
   const [editingMacInput, setEditingMacInput] = useState<string>('');
 
+  // Engine crank & ignition drop protection grace period (default 35s)
+  const [gracePeriodSeconds, setGracePeriodSeconds] = useState<number>(() => {
+    return config.disconnectGracePeriodSeconds ?? 35;
+  });
+
+  const refreshPairedDevices = async () => {
+    setIsLoadingPaired(true);
+    try {
+      const list = await getPairedBluetoothDevices();
+      setPairedDevices(list);
+      const active = getActiveConnectedBluetoothDevice();
+      setActiveConnectedDevice(active);
+    } catch (e) {
+      console.warn('Error loading paired devices', e);
+    } finally {
+      setIsLoadingPaired(false);
+    }
+  };
+
+  // Periodic polling for active connected Bluetooth device while modal is open
+  useEffect(() => {
+    if (!isOpen) return;
+    const interval = setInterval(() => {
+      const active = getActiveConnectedBluetoothDevice();
+      if (active) {
+        setActiveConnectedDevice(active);
+      }
+    }, 2500);
+    return () => clearInterval(interval);
+  }, [isOpen]);
+
+  // Listen for native Android Bluetooth connect/disconnect events
+  useEffect(() => {
+    const handleConnected = (e: any) => {
+      const devName = e.detail?.device;
+      const devMac = e.detail?.macAddress;
+      if (devName) {
+        const cleanMac = devMac ? normalizeMacAddress(devMac) : generateDeviceHardwareMac(devName);
+        setActiveConnectedDevice({ name: devName, macAddress: cleanMac });
+        refreshPairedDevices();
+      }
+    };
+    const handleDisconnected = () => {
+      setActiveConnectedDevice(null);
+      refreshPairedDevices();
+    };
+
+    window.addEventListener('android_bluetooth_connected', handleConnected);
+    window.addEventListener('android_bluetooth_disconnected', handleDisconnected);
+    return () => {
+      window.removeEventListener('android_bluetooth_connected', handleConnected);
+      window.removeEventListener('android_bluetooth_disconnected', handleDisconnected);
+    };
+  }, []);
+
   // Synchronize when modal opens
   useEffect(() => {
     if (isOpen) {
       const initialVeh = config.vehicleReg || (vehicles.length > 0 ? vehicles[0] : '');
       setSelectedVehicle(initialVeh);
+      refreshPairedDevices();
+      if (config.disconnectGracePeriodSeconds !== undefined) {
+        setGracePeriodSeconds(config.disconnectGracePeriodSeconds);
+      }
       if (config.vehicleMappings && config.vehicleMappings.length > 0) {
         setMappings([...config.vehicleMappings]);
       } else if (config.vehicleReg) {
@@ -280,6 +343,10 @@ export const BluetoothSetupModal: React.FC<BluetoothSetupModalProps> = ({
       ];
     });
 
+    // Remember in paired devices list
+    rememberPairedDevice({ name: cleanDevName, macAddress: finalMac });
+    refreshPairedDevices();
+
     if (existingConflictingVehicle) {
       showNotification(
         `Allocated "${cleanDevName}" (MAC: ${finalMac}) to ${targetVehicle}. Note: Separate Bluetooth devices must be allocated per vehicle (already paired to ${existingConflictingVehicle.vehicleReg}).`,
@@ -328,10 +395,17 @@ export const BluetoothSetupModal: React.FC<BluetoothSetupModalProps> = ({
     showNotification(`Cleared Bluetooth allocation for ${targetVehicle}`, 'success');
   };
 
-  // Live Bluetooth scanning using Web Bluetooth API
+  // Live Bluetooth scanning using Web Bluetooth API or Android Native
   const handleScanWebBluetooth = async () => {
     setIsScanningBluetooth(true);
     try {
+      // If Android native bridge has scan method
+      if (typeof window !== 'undefined' && (window as any).AndroidBridge?.scanNearbyDevices) {
+        try {
+          (window as any).AndroidBridge.scanNearbyDevices();
+        } catch (e) {}
+      }
+
       const res = await requestWebBluetoothDevice();
       if (res.success && res.device) {
         const dev = res.device;
@@ -349,46 +423,101 @@ export const BluetoothSetupModal: React.FC<BluetoothSetupModalProps> = ({
           return [newDeviceItem, ...prev];
         });
 
+        rememberPairedDevice({ name: dev.name, macAddress: mac });
+        refreshPairedDevices();
+
         if (selectedVehicle) {
           handleAllocateDevice(selectedVehicle, dev.name, mac, dev.id);
         }
         showNotification(`Found & paired "${dev.name}" (MAC: ${mac}) via Bluetooth!`, 'success');
       } else {
-        showNotification(res.error || 'Scan cancelled or device not selected.', 'error');
+        // Also refresh paired devices in case pairing happened via system dialog
+        refreshPairedDevices();
+        if (res.error && !res.error.includes('cancelled')) {
+          showNotification(res.error, 'error');
+        }
       }
     } finally {
       setIsScanningBluetooth(false);
     }
   };
 
-  // Filtered devices list combining discovered + presets
-  const filteredDevicesList = useMemo(() => {
+  // Available Paired & Discovered Devices list (replaces fake presets catalog)
+  const allAvailablePairedDevices = useMemo(() => {
     const query = deviceSearchQuery.toLowerCase().trim();
-    const combined = [...discoveredDevices, ...COMMON_CAR_BLUETOOTH_PRESETS];
-
-    // Deduplicate by name
     const seen = new Set<string>();
-    const unique = combined.filter((item) => {
-      const lower = item.name.toLowerCase();
-      if (seen.has(lower)) return false;
-      seen.add(lower);
+
+    const combined: Array<PairedDeviceInfo> = [];
+
+    // 1. If an active Bluetooth device is connected right now, ensure it is added
+    if (activeConnectedDevice) {
+      combined.push({
+        name: activeConnectedDevice.name,
+        macAddress: activeConnectedDevice.macAddress,
+        isCurrentlyConnected: true,
+        source: 'android_system'
+      });
+    }
+
+    // 2. Discovered devices from live scan
+    discoveredDevices.forEach((d) => {
+      combined.push({
+        id: d.id,
+        name: d.name,
+        macAddress: d.macAddress,
+        source: 'web_bluetooth' as const
+      });
+    });
+
+    // 3. Saved paired devices from phone / system
+    pairedDevices.forEach((p) => {
+      combined.push(p);
+    });
+
+    const deduplicated = combined.filter((item) => {
+      const key = item.macAddress ? normalizeMacAddress(item.macAddress) : item.name.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
       return true;
     });
 
-    return unique.filter((item) => {
-      const matchesQuery =
-        !query ||
-        item.name.toLowerCase().includes(query) ||
-        item.brand.toLowerCase().includes(query) ||
-        item.category.toLowerCase().includes(query) ||
-        item.macAddress.toLowerCase().includes(query);
-
-      const matchesCat =
-        selectedDeviceCategory === 'All' || item.category === selectedDeviceCategory;
-
-      return matchesQuery && matchesCat;
+    // Mark live connection status
+    const withActiveState = deduplicated.map((item) => {
+      const isActive =
+        item.isCurrentlyConnected ||
+        (activeConnectedDevice &&
+          ((item.macAddress && normalizeMacAddress(item.macAddress) === normalizeMacAddress(activeConnectedDevice.macAddress)) ||
+            item.name.toLowerCase() === activeConnectedDevice.name.toLowerCase()));
+      return { ...item, isCurrentlyConnected: !!isActive };
     });
-  }, [discoveredDevices, deviceSearchQuery, selectedDeviceCategory]);
+
+    // Sort: active connected device first, then allocated to current vehicle, then alphabetical
+    withActiveState.sort((a, b) => {
+      if (a.isCurrentlyConnected && !b.isCurrentlyConnected) return -1;
+      if (!a.isCurrentlyConnected && b.isCurrentlyConnected) return 1;
+
+      const aAlloc = currentAllocation?.deviceName && (
+        a.name.toLowerCase() === currentAllocation.deviceName.toLowerCase() ||
+        (a.macAddress && currentAllocation.deviceMacAddress && normalizeMacAddress(a.macAddress) === normalizeMacAddress(currentAllocation.deviceMacAddress))
+      );
+      const bAlloc = currentAllocation?.deviceName && (
+        b.name.toLowerCase() === currentAllocation.deviceName.toLowerCase() ||
+        (b.macAddress && currentAllocation.deviceMacAddress && normalizeMacAddress(b.macAddress) === normalizeMacAddress(currentAllocation.deviceMacAddress))
+      );
+      if (aAlloc && !bAlloc) return -1;
+      if (!aAlloc && bAlloc) return 1;
+
+      return a.name.localeCompare(b.name);
+    });
+
+    if (!query) return withActiveState;
+
+    return withActiveState.filter(
+      (item) =>
+        item.name.toLowerCase().includes(query) ||
+        item.macAddress.toLowerCase().includes(query)
+    );
+  }, [discoveredDevices, pairedDevices, activeConnectedDevice, currentAllocation, deviceSearchQuery]);
 
   // Save all settings and allocations
   const handleSaveAndApply = () => {
@@ -404,6 +533,7 @@ export const BluetoothSetupModal: React.FC<BluetoothSetupModalProps> = ({
       vehicleReg: primaryVehicle,
       defaultTripType: activeMap?.defaultTripType || 'work',
       autoEndTrip: activeMap?.autoEndTrip ?? true,
+      disconnectGracePeriodSeconds: gracePeriodSeconds,
       vehicleMappings: mappings
     };
 
@@ -955,94 +1085,171 @@ webView.evaluateJavascript("window.EasyLogNative.onBluetoothConnected('$carName'
                 })
               )}
             </div>
+
+            {/* Engine Crank & Ignition Reconnect Grace Period Setting */}
+            <div className="bg-amber-50/70 border border-amber-200/90 rounded-xl p-3.5 space-y-2 mt-3">
+              <div className="flex items-start gap-2.5">
+                <div className="p-1.5 rounded-lg bg-amber-600 text-white shrink-0 mt-0.5">
+                  <Zap size={14} />
+                </div>
+                <div className="space-y-0.5 flex-1 min-w-0">
+                  <div className="font-bold text-amber-950 text-xs flex items-center gap-1.5">
+                    <span>Engine Crank & Ignition Drop Protection</span>
+                    <span className="text-[10px] bg-amber-200/70 text-amber-900 font-bold px-1.5 py-0.2 rounded">
+                      Active Debounce Filter
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-amber-800 leading-relaxed">
+                    When starting your car, turning the key to crank the engine temporarily drops 12V stereo power, disconnecting Bluetooth for 2–10 seconds. EasyLog ignores these brief drops so your drive continues seamlessly without splitting trips or throwing errors.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-amber-200/60">
+                <span className="text-[11px] font-bold text-amber-900 mr-1">Reconnect Grace Window:</span>
+                {[
+                  { label: '20s', val: 20 },
+                  { label: '35s (Recommended)', val: 35 },
+                  { label: '45s', val: 45 },
+                  { label: 'Off (0s)', val: 0 }
+                ].map((opt) => (
+                  <button
+                    key={opt.val}
+                    type="button"
+                    onClick={() => setGracePeriodSeconds(opt.val)}
+                    className={`px-2.5 py-1 text-[11px] font-bold rounded-lg border transition ${
+                      gracePeriodSeconds === opt.val
+                        ? 'bg-amber-600 text-white border-amber-700 shadow-2xs'
+                        : 'bg-white text-gray-700 border-amber-200 hover:bg-amber-100/50'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
 
           {/* ========================================================================= */}
-          {/* STEP 3: Bluetooth Device Search List & Live Web Bluetooth Scanner       */}
+          {/* STEP 3: Paired Devices & Active Bluetooth Scanner                        */}
           {/* ========================================================================= */}
-          <div className="bg-gray-50 border border-gray-200/90 rounded-2xl p-4 space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+          <div className="bg-gray-50 border border-gray-200/90 rounded-2xl p-4 space-y-3.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
                 <h3 className="font-bold text-gray-900 text-xs flex items-center gap-1.5">
-                  <Search size={14} className="text-indigo-600" />
-                  <span>3. Bluetooth Device Search List & Scanner</span>
+                  <Bluetooth size={15} className="text-indigo-600" />
+                  <span>3. Phone's Saved Bluetooth Devices & Active Scanner</span>
                 </h3>
                 <p className="text-[10.5px] text-gray-500 mt-0.5">
-                  Allocating device to vehicle:{' '}
+                  Showing devices already set up in your phone's Bluetooth saved devices. Select your car to allocate its unchanging MAC address to:{' '}
                   <strong className="text-indigo-700 font-mono font-bold bg-indigo-50 px-1.5 py-0.2 rounded border border-indigo-200">
                     {selectedVehicle || 'Select a vehicle above'}
                   </strong>
                 </p>
               </div>
 
-              {/* Live Web Bluetooth Scan Button */}
-              {isWebBluetoothSupported() ? (
+              {/* Action Buttons: Scan & Refresh */}
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={refreshPairedDevices}
+                  disabled={isLoadingPaired}
+                  className="p-1.5 bg-white hover:bg-gray-100 text-gray-700 border border-gray-200 rounded-xl text-xs font-semibold transition"
+                  title="Refresh paired devices from phone"
+                >
+                  <RefreshCw size={13} className={isLoadingPaired ? 'animate-spin text-indigo-600' : ''} />
+                </button>
+
                 <button
                   type="button"
                   onClick={handleScanWebBluetooth}
                   disabled={isScanningBluetooth || !selectedVehicle}
-                  className="px-3 py-1.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-xs disabled:opacity-50 shrink-0"
+                  className="px-3 py-1.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-xs disabled:opacity-50"
+                  title="Discover active Bluetooth devices nearby"
                 >
                   <RadioTower size={13} className={isScanningBluetooth ? 'animate-spin' : ''} />
                   <span>{isScanningBluetooth ? 'Scanning...' : 'Scan Nearby Bluetooth'}</span>
                 </button>
-              ) : (
-                <span className="text-[10.5px] text-gray-400 italic">
-                  Search catalog or enter custom name below
-                </span>
-              )}
+              </div>
             </div>
+
+            {/* Currently Active / Connected Bluetooth Device Card (Prominent 1-Tap Allocation) */}
+            {activeConnectedDevice && (
+              <div className="p-3 bg-emerald-50 border-2 border-emerald-400 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-xs animate-fade-in">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="p-2 rounded-xl bg-emerald-600 text-white shrink-0 animate-pulse">
+                    <Radio size={16} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[10px] font-black uppercase tracking-wider bg-emerald-600 text-white px-1.5 py-0.2 rounded">
+                        Connected Now
+                      </span>
+                      <span className="text-xs font-black text-emerald-950 truncate">
+                        {activeConnectedDevice.name}
+                      </span>
+                    </div>
+                    <div className="text-[10.5px] text-emerald-800 font-mono mt-0.5">
+                      MAC: <strong>{activeConnectedDevice.macAddress}</strong>
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleAllocateDevice(
+                      selectedVehicle,
+                      activeConnectedDevice.name,
+                      activeConnectedDevice.macAddress
+                    )
+                  }
+                  disabled={!selectedVehicle}
+                  className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-xs font-bold shadow-xs transition shrink-0 flex items-center gap-1.5 justify-center"
+                >
+                  <CheckCircle2 size={13} />
+                  <span>Allocate Active Device to {selectedVehicle || 'Vehicle'}</span>
+                </button>
+              </div>
+            )}
 
             {/* Search Input Bar */}
-            <div className="relative">
-              <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-              <input
-                type="text"
-                placeholder="Search Bluetooth devices or MAC address (e.g. Toyota, Tesla, Ford SYNC, CarPlay, 00:1A:7D)..."
-                value={deviceSearchQuery}
-                onChange={(e) => setDeviceSearchQuery(e.target.value)}
-                className="w-full pl-9 pr-3 py-2 bg-white border border-gray-300 rounded-xl text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-              />
-              {deviceSearchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setDeviceSearchQuery('')}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
-                >
-                  <X size={13} />
-                </button>
-              )}
-            </div>
+            {allAvailablePairedDevices.length > 2 && (
+              <div className="relative">
+                <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+                <input
+                  type="text"
+                  placeholder="Filter paired devices or MAC address..."
+                  value={deviceSearchQuery}
+                  onChange={(e) => setDeviceSearchQuery(e.target.value)}
+                  className="w-full pl-9 pr-3 py-2 bg-white border border-gray-300 rounded-xl text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                />
+                {deviceSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setDeviceSearchQuery('')}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+            )}
 
-            {/* Category Filter Pills */}
-            <div className="flex gap-1 overflow-x-auto pb-0.5 text-[10.5px]">
-              {['All', 'Factory Car Audio', 'Infotainment & Hands-Free', 'OBD-II & Diagnostics', 'Aftermarket Head Unit'].map((cat) => (
-                <button
-                  key={cat}
-                  type="button"
-                  onClick={() => setSelectedDeviceCategory(cat)}
-                  className={`px-2.5 py-1 rounded-lg font-semibold transition shrink-0 ${
-                    selectedDeviceCategory === cat
-                      ? 'bg-indigo-600 text-white shadow-2xs'
-                      : 'bg-white text-gray-600 hover:bg-gray-100 border border-gray-200'
-                  }`}
-                >
-                  {cat}
-                </button>
-              ))}
-            </div>
-
-            {/* Filtered Search Results List */}
-            <div className="max-h-56 overflow-y-auto space-y-1.5 pr-0.5">
-              {filteredDevicesList.length === 0 ? (
-                <div className="p-4 bg-white rounded-xl border border-dashed border-gray-300 text-center text-gray-500 text-xs space-y-1">
-                  <p>No Bluetooth presets matched "{deviceSearchQuery}".</p>
-                  <p className="text-[11px] text-gray-400">
-                    You can enter a custom Bluetooth name and MAC address below.
+            {/* Paired & Discovered Devices List */}
+            <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
+              {allAvailablePairedDevices.length === 0 ? (
+                <div className="p-5 bg-white rounded-2xl border border-dashed border-gray-300 text-center text-gray-500 text-xs space-y-2">
+                  <div className="inline-flex p-2 rounded-full bg-blue-50 text-blue-600">
+                    <Bluetooth size={20} />
+                  </div>
+                  <p className="font-bold text-gray-800">No paired Bluetooth devices detected yet</p>
+                  <p className="text-[11px] text-gray-500 max-w-sm mx-auto">
+                    Ensure your phone is paired to your vehicle in Android/Phone Settings &gt; Bluetooth, or tap <strong>Scan Nearby Bluetooth</strong> above while in your car.
                   </p>
                 </div>
               ) : (
-                filteredDevicesList.map((item) => {
+                allAvailablePairedDevices.map((item) => {
                   const isAllocatedToCurrent =
                     currentAllocation.deviceName.toLowerCase() === item.name.toLowerCase() ||
                     (currentAllocation.deviceMacAddress &&
@@ -1061,27 +1268,44 @@ webView.evaluateJavascript("window.EasyLogNative.onBluetoothConnected('$carName'
                         m.deviceName.toLowerCase() === item.name.toLowerCase())
                   );
 
+                  const isDeviceActive = item.isCurrentlyConnected;
+
                   return (
                     <div
                       key={item.id || item.macAddress || item.name}
                       className={`p-2.5 bg-white rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2 shadow-2xs transition ${
-                        isAllocatedToCurrent
-                          ? 'border-indigo-400 bg-indigo-50/30'
+                        isDeviceActive
+                          ? 'border-emerald-500 bg-emerald-50/40 ring-1 ring-emerald-400'
+                          : isAllocatedToCurrent
+                          ? 'border-indigo-400 bg-indigo-50/40'
                           : allocatedToOtherVehicle
-                          ? 'border-amber-200 bg-amber-50/20'
+                          ? 'border-amber-200 bg-amber-50/30'
                           : 'border-gray-200 hover:border-indigo-200'
                       }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                        <div className="p-1.5 rounded-lg bg-blue-50 text-blue-600 shrink-0">
-                          <Bluetooth size={14} />
+                        <div
+                          className={`p-1.5 rounded-lg shrink-0 ${
+                            isDeviceActive
+                              ? 'bg-emerald-600 text-white animate-pulse'
+                              : isAllocatedToCurrent
+                              ? 'bg-indigo-600 text-white'
+                              : 'bg-blue-50 text-blue-600'
+                          }`}
+                        >
+                          {isDeviceActive ? <Radio size={14} /> : <Bluetooth size={14} />}
                         </div>
                         <div className="truncate flex-1">
                           <div className="text-xs font-bold text-gray-900 truncate flex items-center gap-1.5">
                             <span>{item.name}</span>
-                            {isAllocatedToCurrent && (
+                            {isDeviceActive && (
+                              <span className="text-[9.5px] bg-emerald-600 text-white font-black px-1.5 py-0.2 rounded animate-pulse">
+                                ● Connected Now
+                              </span>
+                            )}
+                            {isAllocatedToCurrent && !isDeviceActive && (
                               <span className="text-[9.5px] bg-emerald-100 text-emerald-800 font-bold px-1.5 py-0.2 rounded">
-                                Active for {selectedVehicle}
+                                Allocated to {selectedVehicle}
                               </span>
                             )}
                             {allocatedToOtherVehicle && !isAllocatedToCurrent && (
@@ -1090,14 +1314,25 @@ webView.evaluateJavascript("window.EasyLogNative.onBluetoothConnected('$carName'
                               </span>
                             )}
                           </div>
-                          <div className="text-[10px] text-gray-500 truncate flex items-center gap-2 mt-0.5">
-                            <span>{item.brand}</span>
-                            <span>•</span>
-                            <span className="text-indigo-600 font-medium">{item.category}</span>
-                            <span>•</span>
+                          <div className="text-[10px] text-gray-500 truncate flex items-center gap-1.5 mt-0.5">
                             <span className="font-mono font-bold text-gray-700 bg-gray-100 px-1 py-0.2 rounded border border-gray-200 text-[9.5px]">
                               MAC: {item.macAddress}
                             </span>
+                            {item.source === 'android_system' && (
+                              <span className="text-blue-700 bg-blue-50 px-1 py-0.2 rounded text-[9px] font-medium">
+                                Saved in Phone Bluetooth
+                              </span>
+                            )}
+                            {item.source === 'saved_history' && (
+                              <span className="text-gray-700 bg-gray-100 px-1 py-0.2 rounded text-[9px] font-medium">
+                                Saved Device
+                              </span>
+                            )}
+                            {item.source === 'web_bluetooth' && (
+                              <span className="text-purple-700 bg-purple-50 px-1 py-0.2 rounded text-[9px] font-medium">
+                                Live Discovered
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -1105,15 +1340,23 @@ webView.evaluateJavascript("window.EasyLogNative.onBluetoothConnected('$carName'
                       <div className="flex items-center gap-1.5 shrink-0 justify-end">
                         <button
                           type="button"
-                          onClick={() => handleAllocateDevice(selectedVehicle, item.name, item.macAddress, item.id)}
+                          onClick={() =>
+                            handleAllocateDevice(selectedVehicle, item.name, item.macAddress, item.id)
+                          }
                           disabled={!selectedVehicle}
                           className={`px-3 py-1.5 rounded-lg text-xs font-bold transition shrink-0 ${
-                            isAllocatedToCurrent
-                              ? 'bg-emerald-600 text-white'
+                            isDeviceActive
+                              ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
+                              : isAllocatedToCurrent
+                              ? 'bg-emerald-600 text-white shadow-2xs'
                               : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200'
                           }`}
                         >
-                          {isAllocatedToCurrent ? 'Allocated' : `Allocate to ${selectedVehicle || 'Car'}`}
+                          {isAllocatedToCurrent
+                            ? 'Allocated'
+                            : isDeviceActive
+                            ? `Allocate Active MAC to ${selectedVehicle || 'Vehicle'}`
+                            : `Allocate to ${selectedVehicle || 'Vehicle'}`}
                         </button>
                       </div>
                     </div>
@@ -1125,13 +1368,13 @@ webView.evaluateJavascript("window.EasyLogNative.onBluetoothConnected('$carName'
             {/* Custom Bluetooth Name & MAC Entry */}
             <div className="pt-2.5 border-t border-gray-200 space-y-1.5">
               <label className="block text-[11px] font-bold text-gray-700">
-                Or enter custom Bluetooth device name and unchanging MAC address:
+                Or enter custom Bluetooth device name and unchanging MAC address manually:
               </label>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <div>
                   <input
                     type="text"
-                    placeholder="Friendly Name (e.g. Work Van Audio, CarPlay)"
+                    placeholder="Device Name (e.g. Mazda Connect, Ford SYNC)"
                     value={customDeviceName}
                     onChange={(e) => setCustomDeviceName(e.target.value)}
                     className="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"

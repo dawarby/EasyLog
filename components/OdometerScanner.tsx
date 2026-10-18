@@ -42,6 +42,7 @@ interface OdometerScannerProps {
   title?: string;
   initialData?: Trip | null;
   vehicles?: string[];
+  selectedVehicle?: string;
   onAddVehicle?: (reg: string) => void;
   distanceUnit?: 'km' | 'mi';
   prefilledValue?: number | null; // For chain trips or calibration
@@ -93,6 +94,7 @@ export const OdometerScanner: React.FC<OdometerScannerProps> = ({
   title,
   initialData,
   vehicles = [],
+  selectedVehicle: propSelectedVehicle,
   onAddVehicle,
   distanceUnit = 'km',
   prefilledValue,
@@ -114,13 +116,36 @@ export const OdometerScanner: React.FC<OdometerScannerProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
+  // Helper to ensure stream is attached to video element as soon as it mounts
+  const attachVideoElement = (element: HTMLVideoElement | null) => {
+    videoRef.current = element;
+    if (element && streamRef.current) {
+      if (element.srcObject !== streamRef.current) {
+        element.srcObject = streamRef.current;
+      }
+      element.play().catch((e) => console.warn('Video play interrupted on mount:', e));
+    }
+  };
+
+  // Synchronize stream whenever live camera state turns active
+  useEffect(() => {
+    if (isLiveCameraActive && streamRef.current && videoRef.current) {
+      if (videoRef.current.srcObject !== streamRef.current) {
+        videoRef.current.srcObject = streamRef.current;
+      }
+      videoRef.current.play().catch((e) => console.warn('Video play interrupted:', e));
+    }
+  }, [isLiveCameraActive]);
+
   // Readings & Form State
   const [scannedValue, setScannedValue] = useState<number | null>(prefilledValue || null);
   const [manualOverride, setManualOverride] = useState<string>(prefilledValue ? prefilledValue.toString() : '');
   const [notes, setNotes] = useState<string>(initialData?.notes || '');
   const [clientName, setClientName] = useState<string>(initialData?.clientName || '');
   const [tripType, setTripType] = useState<'work' | 'personal'>(initialData?.tripType || 'work');
-  const [selectedVehicle, setSelectedVehicle] = useState<string>('');
+  const [selectedVehicle, setSelectedVehicle] = useState<string>(
+    propSelectedVehicle || initialData?.registrationNumber || (vehicles.length > 0 ? vehicles[0] : '')
+  );
   const [error, setError] = useState<string | null>(null);
   const [isManualEntry, setIsManualEntry] = useState(false);
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
@@ -132,6 +157,13 @@ export const OdometerScanner: React.FC<OdometerScannerProps> = ({
   // Detect Locale & Standalone
   const locale = typeof navigator !== 'undefined' ? navigator.language : undefined;
   const isStandalone = isStandaloneApp();
+
+  // Pinch-to-Zoom State & Capabilities
+  const [zoomLevel, setZoomLevel] = useState<number>(1);
+  const [zoomRange, setZoomRange] = useState<{ min: number; max: number; step: number }>({ min: 1, max: 4, step: 0.1 });
+  const [hasHardwareZoom, setHasHardwareZoom] = useState<boolean>(false);
+  const pinchStartDistRef = useRef<number | null>(null);
+  const pinchStartZoomRef = useRef<number>(1);
 
   // Stop camera tracks helper
   const stopCameraStream = () => {
@@ -146,7 +178,7 @@ export const OdometerScanner: React.FC<OdometerScannerProps> = ({
     setIsTorchOn(false);
   };
 
-  // Start Live Camera Function
+  // Start Live Camera Function with multi-tier fallback for Android / iOS / Desktops
   const startLiveCamera = async (preferredFacingMode = facingMode) => {
     setError(null);
     setCameraErrorMessage(null);
@@ -164,18 +196,43 @@ export const OdometerScanner: React.FC<OdometerScannerProps> = ({
     }
 
     try {
-      const constraints: MediaStreamConstraints = {
-        video: {
-          facingMode: { ideal: preferredFacingMode },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 }
-        },
-        audio: false
-      };
+      let stream: MediaStream | null = null;
 
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      // Tier 1: Try high-definition with desired facing mode
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: preferredFacingMode },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 }
+          },
+          audio: false
+        });
+      } catch (tier1Err) {
+        console.warn('Tier 1 camera constraints failed, attempting fallback:', tier1Err);
+        // Tier 2: Try facingMode only without strict resolution
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: preferredFacingMode },
+            audio: false
+          });
+        } catch (tier2Err) {
+          console.warn('Tier 2 camera facingMode failed, attempting basic video:', tier2Err);
+          // Tier 3: Basic generic video constraint
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false
+          });
+        }
+      }
+
+      if (!stream) {
+        throw new Error('Unable to acquire camera video stream.');
+      }
+
       streamRef.current = stream;
 
+      // Attach immediately to videoRef if available
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         videoRef.current.play().catch((e) => console.warn('Video play interrupted:', e));
@@ -184,10 +241,23 @@ export const OdometerScanner: React.FC<OdometerScannerProps> = ({
       setIsLiveCameraActive(true);
       setIsCameraStarting(false);
 
-      // Check if torch/flashlight is supported
+      // Check if torch/flashlight and zoom are supported
       const track = stream.getVideoTracks()[0];
       const capabilities: any = track.getCapabilities?.() || {};
       setHasTorch(Boolean(capabilities.torch));
+
+      if (capabilities.zoom) {
+        setHasHardwareZoom(true);
+        setZoomRange({
+          min: capabilities.zoom.min || 1,
+          max: capabilities.zoom.max || 5,
+          step: capabilities.zoom.step || 0.1
+        });
+      } else {
+        setHasHardwareZoom(false);
+        setZoomRange({ min: 1, max: 4, step: 0.1 });
+      }
+      setZoomLevel(1);
     } catch (err: any) {
       setIsCameraStarting(false);
       setIsLiveCameraActive(false);
@@ -207,6 +277,55 @@ export const OdometerScanner: React.FC<OdometerScannerProps> = ({
       } else {
         setCameraErrorMessage(err?.message || 'Unable to open camera stream. Try using the system camera button below.');
       }
+    }
+  };
+
+  // Zoom control function (supports hardware camera zoom and CSS scale fallback)
+  const applyZoom = async (newZoom: number) => {
+    const clamped = Math.min(Math.max(newZoom, zoomRange.min), zoomRange.max);
+    const rounded = Math.round(clamped * 10) / 10;
+    setZoomLevel(rounded);
+
+    if (streamRef.current && hasHardwareZoom) {
+      try {
+        const track = streamRef.current.getVideoTracks()[0];
+        await (track as any).applyConstraints({
+          advanced: [{ zoom: rounded }]
+        });
+      } catch (e) {
+        console.warn('Hardware camera zoom failed, falling back to visual zoom:', e);
+      }
+    }
+  };
+
+  // Multi-touch Pinch to Zoom Event Handlers
+  const handleTouchStart = (e: React.TouchEvent) => {
+    if (e.touches.length === 2) {
+      const dist = Math.hypot(
+        e.touches[0].clientX - e.touches[1].clientX,
+        e.touches[0].clientY - e.touches[1].clientY
+      );
+      pinchStartDistRef.current = dist;
+      pinchStartZoomRef.current = zoomLevel;
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent) => {
+    if (e.touches.length === 2 && pinchStartDistRef.current !== null) {
+      e.preventDefault();
+      const dist = Math.hypot(
+        e.touches[0].clientX - e.touches[1].clientX,
+        e.touches[0].clientY - e.touches[1].clientY
+      );
+      const factor = dist / pinchStartDistRef.current;
+      const targetZoom = pinchStartZoomRef.current * factor;
+      applyZoom(targetZoom);
+    }
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent) => {
+    if (e.touches.length < 2) {
+      pinchStartDistRef.current = null;
     }
   };
 
@@ -246,7 +365,17 @@ export const OdometerScanner: React.FC<OdometerScannerProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    ctx.drawImage(video, 0, 0, width, height);
+    if (!hasHardwareZoom && zoomLevel > 1) {
+      // Crop central zoomed region so the captured photo matches the user's pinch zoom
+      const sw = width / zoomLevel;
+      const sh = height / zoomLevel;
+      const sx = (width - sw) / 2;
+      const sy = (height - sh) / 2;
+      ctx.drawImage(video, sx, sy, sw, sh, 0, 0, width, height);
+    } else {
+      ctx.drawImage(video, 0, 0, width, height);
+    }
+
     const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
 
     // Stop camera stream once frame is snapped
@@ -435,7 +564,7 @@ export const OdometerScanner: React.FC<OdometerScannerProps> = ({
   const modalTitle = title || (mode === 'start' ? 'Start Trip — Scan Odometer' : 'End Trip — Scan Odometer');
 
   return (
-    <div className="fixed inset-0 bg-black/90 z-50 flex items-center justify-center p-3 sm:p-4 backdrop-blur-xs">
+    <div className="fixed inset-0 bg-black/90 z-[70] flex items-center justify-center p-3 sm:p-4 backdrop-blur-xs">
       <div className="w-full max-w-lg bg-white rounded-3xl shadow-2xl flex flex-col max-h-[95vh] overflow-hidden">
         {/* Header */}
         <div className="bg-gray-50 px-5 py-3.5 border-b border-gray-100 flex justify-between items-center shrink-0">
@@ -500,13 +629,22 @@ export const OdometerScanner: React.FC<OdometerScannerProps> = ({
 
               {/* 2. Live Camera Viewfinder */}
               {!previewUrl && isLiveCameraActive && (
-                <div className="relative w-full h-full flex items-center justify-center bg-black overflow-hidden">
+                <div
+                  className="relative w-full h-full flex items-center justify-center bg-black overflow-hidden touch-none"
+                  onTouchStart={handleTouchStart}
+                  onTouchMove={handleTouchMove}
+                  onTouchEnd={handleTouchEnd}
+                >
                   <video
-                    ref={videoRef}
+                    ref={attachVideoElement}
                     autoPlay
                     playsInline
                     muted
-                    className="w-full h-full object-cover"
+                    className="w-full h-full object-cover transition-transform duration-75"
+                    style={{
+                      transform: !hasHardwareZoom && zoomLevel > 1 ? `scale(${zoomLevel})` : undefined,
+                      transformOrigin: 'center center'
+                    }}
                   />
 
                   {/* Viewfinder Alignment Guide */}
@@ -520,6 +658,12 @@ export const OdometerScanner: React.FC<OdometerScannerProps> = ({
 
                       <div className="absolute -top-6 left-1/2 -translate-x-1/2 bg-black/70 px-2 py-0.5 rounded text-[10px] font-bold text-white tracking-wide uppercase whitespace-nowrap">
                         Align Odometer Numbers
+                      </div>
+
+                      {/* Pinch to Zoom Hint inside guide */}
+                      <div className="absolute -bottom-6 left-1/2 -translate-x-1/2 bg-black/60 px-2.5 py-0.5 rounded-full text-[9px] font-medium text-white/90 tracking-wide flex items-center gap-1 whitespace-nowrap">
+                        <span>🤏 Pinch to zoom</span>
+                        <span className="text-amber-300 font-bold font-mono">({zoomLevel.toFixed(1)}x)</span>
                       </div>
                     </div>
                   </div>
@@ -548,6 +692,25 @@ export const OdometerScanner: React.FC<OdometerScannerProps> = ({
                     >
                       <RotateCw size={15} />
                     </button>
+                  </div>
+
+                  {/* Quick Zoom Preset Buttons (1x, 2x, 3x) */}
+                  <div className="absolute top-3 left-3 flex items-center gap-1.5 z-20 bg-black/60 backdrop-blur-md p-1 rounded-xl border border-white/20">
+                    {[1, 2, 3].map((val) => (
+                      <button
+                        key={val}
+                        type="button"
+                        onClick={() => applyZoom(val)}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-bold transition ${
+                          Math.abs(zoomLevel - val) < 0.2
+                            ? 'bg-indigo-600 text-white shadow-xs'
+                            : 'text-white/80 hover:text-white hover:bg-white/10'
+                        }`}
+                        title={`Zoom ${val}x`}
+                      >
+                        {val}x
+                      </button>
+                    ))}
                   </div>
 
                   {/* Bottom Camera Action Bar */}
@@ -918,7 +1081,7 @@ export const OdometerScanner: React.FC<OdometerScannerProps> = ({
                   className="py-3 px-4 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold shadow-md shadow-indigo-200 transition text-xs flex items-center justify-center gap-1.5 disabled:opacity-50"
                 >
                   {isProcessing && !manualOverride && <Loader2 className="animate-spin" size={14} />}
-                  <span>Confirm Reading</span>
+                  <span>{title?.includes('Calibration') ? 'Apply Calibration Reading' : 'Confirm Reading'}</span>
                 </button>
               </div>
             </div>

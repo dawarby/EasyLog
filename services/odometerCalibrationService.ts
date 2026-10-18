@@ -148,18 +148,22 @@ export function createAtoCalibrationTrip(
   imageUrl?: string,
   notes?: string
 ): Trip {
-  const drift = physicalDashboardReading - currentAppOdometer;
+  const isInitial = currentAppOdometer <= 0;
+  const drift = isInitial ? 0 : physicalDashboardReading - currentAppOdometer;
   const now = new Date().toISOString();
 
-  // ATO Division 28 & FBT Rule: Any unexplained positive discrepancy is attributed to unlogged Personal travel
-  // to prevent inflating business percentage deductions.
-  const distanceAdjustment = drift > 0 ? drift : 0;
+  // Calibration records are baseline alignment checkpoints, NOT actual driving travel.
+  // Setting distance to 0 keeps calibration KMs strictly separated from actual driving KMs
+  // to ensure travel percentages (Business %) are 100% accurate.
+  const distanceAdjustment = 0;
   const tripType = 'personal';
 
-  let compliantNote = notes?.trim() || 'ATO Monthly Odometer Calibration & Cluster Alignment';
-  if (drift !== 0) {
+  let compliantNote = notes?.trim() || (isInitial ? 'Initial Odometer Calibration Baseline' : 'ATO Monthly Odometer Calibration & Cluster Alignment');
+  if (isInitial) {
+    compliantNote = `Initial Odometer Baseline Calibration: Starting at ${physicalDashboardReading.toLocaleString()} km (Odometer baseline set; not counted as driving distance)`;
+  } else if (drift !== 0) {
     const sign = drift > 0 ? `+${drift}` : `${drift}`;
-    compliantNote += ` (Dashboard cluster adjusted ${sign} km vs GPS estimate. Logbook baseline synchronized)`;
+    compliantNote += ` (Dashboard cluster aligned ${sign} km vs GPS estimate. Baseline synchronized; calibration kept separate from driving travel)`;
   } else {
     compliantNote += ' (Dashboard verified: 100% exact match with GPS estimate)';
   }
@@ -169,7 +173,7 @@ export function createAtoCalibrationTrip(
     status: 'completed',
     verificationStatus: 'verified', // Pre-verified since user confirmed actual dashboard
     start: {
-      value: currentAppOdometer,
+      value: isInitial ? physicalDashboardReading : currentAppOdometer,
       timestamp: now,
       imageUrl
     },
@@ -180,7 +184,7 @@ export function createAtoCalibrationTrip(
     },
     distance: distanceAdjustment,
     tripType,
-    clientName: 'ATO Odometer Calibration',
+    clientName: isInitial ? 'Initial Odometer Baseline' : 'ATO Odometer Calibration',
     registrationNumber: vehicleReg.toUpperCase(),
     notes: compliantNote,
     trackingMode: 'camera',
@@ -231,7 +235,7 @@ export function processSilentPhotoCalibration(
 
   // Create an automatic recalibration alignment entry to adjust previous end trip to actual photo reading
   const sign = drift > 0 ? `+${drift}` : `${drift}`;
-  const notes = `ATO Auto-Recalibration: Aligned previous trip end (${lastRecordedEndOdo}) to photo-verified start (${photoOdoValue}). Drift: ${sign} km. Baseline synced.`;
+  const notes = `ATO Auto-Recalibration: Aligned previous trip end (${lastRecordedEndOdo}) to photo-verified start (${photoOdoValue}). Drift: ${sign} km. Baseline synced (separated from travel distance).`;
 
   const calibrationTrip: Trip = {
     id: crypto.randomUUID(),
@@ -247,7 +251,7 @@ export function processSilentPhotoCalibration(
       timestamp: now,
       imageUrl: photoImageUrl
     },
-    distance: drift > 0 ? drift : 0, // ATO Division 28 rule: Unlogged movement attributed to personal
+    distance: 0, // Calibration alignment is kept separate from actual driven KMs
     tripType: 'personal',
     clientName: 'ATO Cluster Auto-Recalibration',
     registrationNumber: regUpper,

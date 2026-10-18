@@ -250,6 +250,22 @@ export const HomeWorkLocationSettings: React.FC<HomeWorkLocationSettingsProps> =
     onSaved?.(newConfig);
   };
 
+  const handleToggleItinerantWorker = (checked: boolean) => {
+    const newConfig = {
+      ...config,
+      itinerantWorkerMode: checked
+    };
+    setConfig(newConfig);
+    saveHomeWorkConfig(newConfig);
+    showNotification?.(
+      checked
+        ? '✅ Itinerant Worker Mode active: Trips from/to Home for work will NOT be automatically forced to personal (ATO TR 95/34).'
+        : 'Itinerant Worker Mode disabled: Trips from/to Home default to Personal.',
+      'success'
+    );
+    onSaved?.(newConfig);
+  };
+
   // Proximity calculations
   const homeDist =
     currentCoords && config.home.latitude && config.home.longitude
@@ -322,6 +338,45 @@ export const HomeWorkLocationSettings: React.FC<HomeWorkLocationSettingsProps> =
               className="sr-only peer"
             />
             <div className="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600"></div>
+          </label>
+        </div>
+      </div>
+
+      {/* Itinerant Worker Setting (Ignore Auto-Personal for Home Trips) */}
+      <div className={`border-2 rounded-2xl p-4 shadow-sm transition-all space-y-3 ${
+        config.itinerantWorkerMode 
+          ? 'bg-gradient-to-r from-blue-50 to-indigo-50 border-indigo-400' 
+          : 'bg-white border-gray-200'
+      }`}>
+        <div className="flex items-start justify-between">
+          <div className="space-y-1.5 pr-4">
+            <div className="flex items-center space-x-2">
+              <span className="font-bold text-sm text-gray-900">
+                Itinerant Worker Mode
+              </span>
+              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                config.itinerantWorkerMode 
+                  ? 'bg-indigo-600 text-white shadow-2xs' 
+                  : 'bg-gray-100 text-gray-600'
+              }`}>
+                {config.itinerantWorkerMode ? 'Active: Auto-Personal Ignored' : 'Off (Standard Default)'}
+              </span>
+            </div>
+            <p className="text-xs text-gray-600 leading-normal">
+              For mobile & itinerant workers (such as <strong>Disability Support Workers</strong>, in-home carers, traveling nurses, and mobile technicians) who travel directly between home and client residences. Under <strong>ATO Taxation Ruling TR 95/34</strong>, journeys starting from home to your first client and returning from your last client back home can be deductible business travel.
+            </p>
+            <p className="text-[11px] text-indigo-900 font-medium bg-white/70 p-2 rounded-lg border border-indigo-100">
+              💡 <strong>When enabled:</strong> Trips starting or ending at home will <em>NOT</em> be forced to Personal, allowing you to easily log client visits directly from home.
+            </p>
+          </div>
+          <label className="relative inline-flex items-center cursor-pointer shrink-0 mt-1">
+            <input
+              type="checkbox"
+              checked={!!config.itinerantWorkerMode}
+              onChange={(e) => handleToggleItinerantWorker(e.target.checked)}
+              className="sr-only peer"
+            />
+            <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
           </label>
         </div>
       </div>

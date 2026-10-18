@@ -15,8 +15,8 @@ import { TripMapModal } from './components/TripMapModal';
 import { TripVerificationModal } from './components/TripVerificationModal';
 import { OdometerCalibrationModal } from './components/OdometerCalibrationModal';
 import { CalibrationReminderBanner } from './components/CalibrationReminderBanner';
-import { calculateDistance, reverseGeocode, isPlaceholderAddress, requestScreenWakeLock, releaseScreenWakeLock, playTripStartTone, playTripEndTone, triggerHaptic, getCurrentPosition } from './services/gpsService';
-import { getStoredBluetoothConfig, saveBluetoothConfig, STORAGE_KEY_PASSENGER_MODE, DEFAULT_BT_CONFIG, syncWithNativeAndroidBridge, getVehicleForBluetoothDevice } from './services/bluetoothService';
+import { calculateDistance, reverseGeocode, isPlaceholderAddress, requestScreenWakeLock, releaseScreenWakeLock, playTripStartTone, playTripEndTone, triggerHaptic, getCurrentPosition, startBackgroundGpsKeepAlive, stopBackgroundGpsKeepAlive } from './services/gpsService';
+import { getStoredBluetoothConfig, saveBluetoothConfig, STORAGE_KEY_PASSENGER_MODE, DEFAULT_BT_CONFIG, syncWithNativeAndroidBridge, getVehicleForBluetoothDevice, STORAGE_KEY_BT_CONFIG } from './services/bluetoothService';
 import { getVehicleCalibrationStatus, getOverdueVehicles } from './services/odometerCalibrationService';
 import { sendCalibrationReminderNotification } from './services/pushNotificationService';
 import { getStoredHomeWorkConfig, evaluateTripPurpose, isLocationMatch } from './services/locationConfigService';
@@ -109,10 +109,125 @@ const getFYDefaults = () => {
   return { start: startStr, end: endStr };
 };
 
+export const isCarRegisteredAndSetup = (): boolean => {
+  try {
+    if (typeof localStorage === 'undefined') return false;
+    if (localStorage.getItem('easylog_car_setup_completed') === 'true') {
+      return true;
+    }
+    const savedVehicles = localStorage.getItem(STORAGE_KEY_VEHICLES) || localStorage.getItem('snaplog_vehicles');
+    if (savedVehicles) {
+      const parsed: string[] = JSON.parse(savedVehicles);
+      const realVehicles = parsed.filter(v => v !== 'ABC-123' && v !== 'XYZ-999');
+      if (realVehicles.length > 0) return true;
+    }
+    const btConfigRaw = localStorage.getItem(STORAGE_KEY_BT_CONFIG) || localStorage.getItem('snaplog_bt_config');
+    if (btConfigRaw) {
+      const parsed = JSON.parse(btConfigRaw);
+      if (parsed.vehicleReg && parsed.vehicleReg !== 'ABC-123' && parsed.vehicleReg !== 'MY-CAR') return true;
+      if (parsed.vehicleMappings && parsed.vehicleMappings.length > 0) {
+        const realMappings = parsed.vehicleMappings.filter((m: any) => m.vehicleReg && m.vehicleReg !== 'ABC-123');
+        if (realMappings.length > 0) return true;
+      }
+    }
+  } catch (e) {}
+  return false;
+};
+
+const loadInitialHistory = (): Trip[] => {
+  try {
+    const hasCarSetup = isCarRegisteredAndSetup();
+    const easyRaw = localStorage.getItem(STORAGE_KEY_TRIPS);
+    const snapRaw = localStorage.getItem('snaplog_trips');
+    const easyTrips: Trip[] = easyRaw ? JSON.parse(easyRaw) : [];
+    const snapTrips: Trip[] = snapRaw ? JSON.parse(snapRaw) : [];
+
+    // Combine trips from both keys by unique ID (prioritizing non-demo trips)
+    const tripDict: Record<string, Trip> = {};
+    snapTrips.forEach((t: Trip) => { if (t && t.id) tripDict[t.id] = t; });
+    easyTrips.forEach((t: Trip) => { if (t && t.id) tripDict[t.id] = t; });
+
+    const sanitizeTrips = (tripsList: Trip[]): Trip[] => {
+      return tripsList.map(t => {
+        const isCalib = !!t.isCalibration || 
+          t.clientName?.toLowerCase().includes('calibration') || 
+          t.clientName?.toLowerCase().includes('odometer baseline') ||
+          t.notes?.toLowerCase().includes('initial odometer baseline') ||
+          t.notes?.toLowerCase().includes('calibration baseline') ||
+          t.notes?.toLowerCase().includes('cluster alignment') ||
+          t.notes?.toLowerCase().includes('baseline calibration');
+
+        if (isCalib) {
+          return {
+            ...t,
+            isCalibration: true,
+            calibrationDrift: t.calibrationDrift ?? (t.distance && t.distance > 0 ? t.distance : 0),
+            distance: 0
+          };
+        }
+        return t;
+      });
+    };
+
+    const combined: Trip[] = sanitizeTrips(Object.values(tripDict));
+    const hasRealTrips = combined.some((t: Trip) => !t.id.startsWith('demo-'));
+    const effectiveCombined = hasRealTrips ? combined.filter((t: Trip) => !t.id.startsWith('demo-')) : combined;
+
+    if (effectiveCombined.length > 0) {
+      // If car is already setup, never retain sample demo trips
+      return hasCarSetup ? effectiveCombined.filter((t: Trip) => !t.id.startsWith('demo-')) : effectiveCombined;
+    }
+
+    // Also check if any backup has saved trips
+    const backupsRaw = localStorage.getItem(STORAGE_KEY_BACKUPS) || localStorage.getItem('snaplog_backups');
+    if (backupsRaw) {
+      const parsedBackups: Backup[] = JSON.parse(backupsRaw);
+      if (Array.isArray(parsedBackups) && parsedBackups.length > 0 && parsedBackups[0]?.data?.length > 0) {
+        return sanitizeTrips(parsedBackups[0].data);
+      }
+    }
+
+    // DO NOT ADD SAMPLE TRIPS ONCE A CAR HAS BEEN REGISTERED AND SETUP!
+    if (hasCarSetup) {
+      return [];
+    }
+
+    return DEMO_TRIPS;
+  } catch (e) {
+    console.error("Failed to parse history on startup", e);
+    return isCarRegisteredAndSetup() ? [] : DEMO_TRIPS;
+  }
+};
+
+const loadInitialVehicles = (): string[] => {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY_VEHICLES) || localStorage.getItem('snaplog_vehicles');
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const real = parsed.filter(v => v !== 'ABC-123' && v !== 'XYZ-999');
+        if (real.length > 0) return real;
+        return parsed;
+      }
+    }
+    const btConfigRaw = localStorage.getItem(STORAGE_KEY_BT_CONFIG) || localStorage.getItem('snaplog_bt_config');
+    if (btConfigRaw) {
+      const parsed = JSON.parse(btConfigRaw);
+      const btReg = parsed.vehicleReg || parsed.vehicleMappings?.[0]?.vehicleReg;
+      if (btReg && btReg !== 'ABC-123' && btReg !== 'MY-CAR') {
+        return [btReg.toUpperCase()];
+      }
+    }
+  } catch (e) {
+    console.error("Failed to parse vehicles on startup", e);
+  }
+  return [];
+};
+
 export default function App() {
   const [activeTrip, setActiveTrip] = useState<Trip | null>(null);
-  const [history, setHistory] = useState<Trip[]>([]);
-  const [vehicles, setVehicles] = useState<string[]>([]);
+  const [history, setHistory] = useState<Trip[]>(loadInitialHistory);
+  const [vehicles, setVehicles] = useState<string[]>(loadInitialVehicles);
   const [showScanner, setShowScanner] = useState<boolean>(false);
   const [scannerMode, setScannerMode] = useState<'start' | 'end'>('start');
   
@@ -138,6 +253,38 @@ export default function App() {
   const [bluetoothConfig, setBluetoothConfig] = useState<BluetoothConfig>(getStoredBluetoothConfig());
   const [passengerMode, setPassengerMode] = useState<boolean>(false);
   const hasProcessedUrlAction = useRef(false);
+
+  // Bluetooth Engine Crank & Disconnect Grace Period Refs
+  const pendingDisconnectTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const isDisconnectPendingRef = useRef<boolean>(false);
+  const activeTripRef = useRef<Trip | null>(activeTrip);
+  const trackedGpsDistanceRef = useRef<number>(trackedGpsDistance);
+  const currentGpsLocationRef = useRef<LocationPoint | null>(currentGpsLocation);
+  const bluetoothConfigRef = useRef<BluetoothConfig>(bluetoothConfig);
+
+  useEffect(() => {
+    activeTripRef.current = activeTrip;
+  }, [activeTrip]);
+
+  useEffect(() => {
+    trackedGpsDistanceRef.current = trackedGpsDistance;
+  }, [trackedGpsDistance]);
+
+  useEffect(() => {
+    currentGpsLocationRef.current = currentGpsLocation;
+  }, [currentGpsLocation]);
+
+  useEffect(() => {
+    bluetoothConfigRef.current = bluetoothConfig;
+  }, [bluetoothConfig]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingDisconnectTimerRef.current) {
+        clearTimeout(pendingDisconnectTimerRef.current);
+      }
+    };
+  }, []);
 
   // Map View Modal State
   const [isMapModalOpen, setIsMapModalOpen] = useState<boolean>(false);
@@ -271,7 +418,7 @@ export default function App() {
       const effectiveCombined = hasRealTrips ? combined.filter((t: Trip) => !t.id.startsWith('demo-')) : combined;
 
       if (effectiveCombined.length > 0) {
-        loadedHistory = effectiveCombined;
+        loadedHistory = isCarRegisteredAndSetup() ? effectiveCombined.filter((t: Trip) => !t.id.startsWith('demo-')) : effectiveCombined;
       } else {
         // Also check if any backup has saved trips
         const backupsRaw = localStorage.getItem(STORAGE_KEY_BACKUPS) || localStorage.getItem('snaplog_backups');
@@ -284,13 +431,28 @@ export default function App() {
       }
 
       if (loadedHistory.length === 0) {
-        loadedHistory = DEMO_TRIPS;
+        if (!isCarRegisteredAndSetup()) {
+          loadedHistory = DEMO_TRIPS;
+        }
       }
     } catch (e) {
       console.error("Failed to parse history", e);
-      loadedHistory = DEMO_TRIPS;
+      if (!isCarRegisteredAndSetup()) {
+        loadedHistory = DEMO_TRIPS;
+      }
     }
-    setHistory(loadedHistory);
+    const sanitizedHistory = loadedHistory.map((t: Trip) => {
+      if (t.isCalibration && t.distance && t.distance > 0) {
+        return {
+          ...t,
+          calibrationDrift: t.calibrationDrift ?? t.distance,
+          distance: 0
+        };
+      }
+      return t;
+    });
+    const finalHistory = isCarRegisteredAndSetup() ? sanitizedHistory.filter((t: Trip) => !t.id.startsWith('demo-')) : sanitizedHistory;
+    setHistory(finalHistory);
 
     // 2. Load Active Trip
     if (savedActive) {
@@ -438,13 +600,90 @@ export default function App() {
       setPassengerMode: (enabled: boolean) => {
         handlePassengerModeToggle(enabled);
       },
-      isTripActive: () => !!activeTrip
+      isTripActive: () => !!activeTrip,
+      syncCompletedNativeTrips: () => syncCompletedNativeTrips()
     };
+
+    // Sync any trips completed in background while device was locked/in-pocket
+    const syncCompletedNativeTrips = () => {
+      if (typeof (window as any).AndroidBridge?.getCompletedNativeTrips === 'function') {
+        try {
+          const raw = (window as any).AndroidBridge.getCompletedNativeTrips();
+          if (raw) {
+            const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              parsed.forEach((nativeTrip: any) => {
+                const dist = Math.round((nativeTrip.distanceKm || 0) * 10) / 10;
+                // Discard 0 km false starts / ignition tests
+                if (dist < 0.1) return;
+
+                const targetVehicle = nativeTrip.vehicleReg || bluetoothConfig.vehicleReg || vehicles[0] || 'MY-CAR';
+                const startOdo = getLastKnownOdoForVehicle(targetVehicle) || 0;
+                const endOdo = startOdo + Math.round(dist);
+
+                const newCompletedTrip: Trip = {
+                  id: crypto.randomUUID(),
+                  status: 'completed',
+                  verificationStatus: 'pending',
+                  distance: dist,
+                  tripType: (nativeTrip.tripType as any) || bluetoothConfig.defaultTripType || 'work',
+                  registrationNumber: targetVehicle,
+                  trackingMode: 'gps',
+                  triggerSource: 'bluetooth',
+                  notes: nativeTrip.notes || 'Recorded in background via car Bluetooth',
+                  start: {
+                    value: startOdo,
+                    timestamp: nativeTrip.startTime || new Date().toISOString(),
+                    location: {
+                      latitude: nativeTrip.startLat || 0,
+                      longitude: nativeTrip.startLon || 0,
+                      address: nativeTrip.startAddress || 'Start location'
+                    }
+                  },
+                  end: {
+                    value: endOdo,
+                    timestamp: nativeTrip.endTime || new Date().toISOString(),
+                    location: {
+                      latitude: nativeTrip.endLat || 0,
+                      longitude: nativeTrip.endLon || 0,
+                      address: nativeTrip.endAddress || 'End location'
+                    }
+                  },
+                  startLocation: {
+                    latitude: nativeTrip.startLat || 0,
+                    longitude: nativeTrip.startLon || 0,
+                    address: nativeTrip.startAddress || 'Start location'
+                  },
+                  endLocation: {
+                    latitude: nativeTrip.endLat || 0,
+                    longitude: nativeTrip.endLon || 0,
+                    address: nativeTrip.endAddress || 'End location'
+                  }
+                };
+
+                setHistory((prev) => [
+                  newCompletedTrip,
+                  ...prev.filter(t => !t.id.startsWith('demo-'))
+                ]);
+                showNotification(`🚗 Synced background trip: ${dist} km logged for ${targetVehicle}!`, 'success');
+              });
+              (window as any).AndroidBridge.clearCompletedNativeTrips?.();
+            }
+          }
+        } catch (e) {
+          console.warn('Error syncing native trips', e);
+        }
+      }
+    };
+
+    syncCompletedNativeTrips();
+    window.addEventListener('focus', syncCompletedNativeTrips);
 
     // Sync current preferences to native Android shared preferences if running in native app
     syncWithNativeAndroidBridge(bluetoothConfig, passengerMode);
 
     return () => {
+      window.removeEventListener('focus', syncCompletedNativeTrips);
       window.removeEventListener('open-verification-queue', handleOpenVerification);
       window.removeEventListener('open-calibration-dialog', handleOpenCalibrationEvent);
       window.removeEventListener('android_bluetooth_connected', handleNativeConnect);
@@ -452,12 +691,13 @@ export default function App() {
     };
   }, [history, vehicles, activeTrip, passengerMode, bluetoothConfig]);
 
-  // Sync vehicles from history to ensure list is complete
+  // Sync vehicles from history to ensure list is complete (ignoring sample demo vehicles)
   useEffect(() => {
     const historyRegos = new Set(
       history
+        .filter(t => !t.id.startsWith('demo-'))
         .map(t => t.registrationNumber)
-        .filter((r): r is string => !!r && r.trim() !== '')
+        .filter((r): r is string => !!r && r.trim() !== '' && r !== 'ABC-123' && r !== 'XYZ-999')
         .map(r => r.toUpperCase())
     );
 
@@ -465,7 +705,10 @@ export default function App() {
 
     if (hasMissing) {
       setVehicles(prev => {
-        const unique = new Set([...prev, ...historyRegos]);
+        const unique = new Set([
+          ...prev.filter(v => v !== 'ABC-123' && v !== 'XYZ-999'),
+          ...historyRegos
+        ]);
         if (unique.size === prev.length) return prev;
         return Array.from(unique).sort();
       });
@@ -475,6 +718,16 @@ export default function App() {
   // Save data on change
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY_TRIPS, JSON.stringify(history));
+    if (isCarRegisteredAndSetup()) {
+      try {
+        const snapRaw = localStorage.getItem('snaplog_trips');
+        if (snapRaw) {
+          const snapTrips: Trip[] = JSON.parse(snapRaw);
+          const nonDemo = snapTrips.filter(t => !t.id.startsWith('demo-'));
+          localStorage.setItem('snaplog_trips', JSON.stringify(nonDemo));
+        }
+      } catch (e) {}
+    }
   }, [history]);
 
   useEffect(() => {
@@ -577,10 +830,11 @@ export default function App() {
       return;
     }
 
-    // Screen Wake Lock
+    // Screen Wake Lock & Background Audio Keep-Alive for Mobile/Android In-Pocket Tracking
     if (keepScreenAwake) {
       requestScreenWakeLock().then(setIsWakeLockActive);
     }
+    startBackgroundGpsKeepAlive();
 
     // Elapsed Duration Timer
     const startTime = new Date(activeTrip.start.timestamp).getTime();
@@ -588,6 +842,20 @@ export default function App() {
       const elapsed = Math.max(0, Math.floor((Date.now() - startTime) / 1000));
       setGpsDurationSeconds(elapsed);
     }, 1000);
+
+    // Native Android Foreground Service Distance Poller (keeps tracking when device is locked/in-pocket)
+    const nativePollInterval = setInterval(() => {
+      if (typeof (window as any).AndroidBridge?.getTrackedDistanceKm === 'function') {
+        try {
+          const nativeKm = (window as any).AndroidBridge.getTrackedDistanceKm();
+          if (typeof nativeKm === 'number' && nativeKm >= 0) {
+            const unitDist = distanceUnit === 'mi' ? nativeKm * 0.621371 : nativeKm;
+            setTrackedGpsDistance(unitDist);
+            setActiveTrip((curr) => curr ? { ...curr, distance: unitDist } : null);
+          }
+        } catch (e) {}
+      }
+    }, 2000);
 
     // Geolocation Watcher
     let lastLat: number | null = activeTrip.startLocation?.latitude || null;
@@ -615,8 +883,8 @@ export default function App() {
             address: prev?.address || 'Tracking GPS route...'
           }));
 
-          // Filter out extreme inaccurate fixes (> 100m) for distance calculations
-          if (accuracy > 100) return;
+          // Strict Accuracy Filter: reject inaccurate fixes (> 18m) to prevent multi-path drift and fake jumps
+          if (!accuracy || accuracy > 18) return;
 
           // If active trip's start location was missing coordinates (0,0) or still has placeholder address,
           // backfill it immediately with this accurate fix!
@@ -686,30 +954,77 @@ export default function App() {
             });
           }
 
+          // If running in Native Android app, let the Android foreground service track distance authoritatively
+          const isNativeAndroid = typeof (window as any).AndroidBridge?.getTrackedDistanceKm === 'function';
+
           if (lastLat !== null && lastLon !== null) {
             const delta = calculateDistance(lastLat, lastLon, latitude, longitude, distanceUnit);
-            // Ignore jitter: minimum displacement 8m unless speed indicates movement
-            if (delta >= (distanceUnit === 'mi' ? 0.005 : 0.008) || rawSpeedKmh > 3) {
-              lastMoveTime = Date.now();
+            const now = Date.now();
+            const timeDeltaSec = (now - lastMoveTime) / 1000;
+            const deltaKm = distanceUnit === 'mi' ? delta * 1.60934 : delta;
+            const impliedSpeedKmh = timeDeltaSec > 0 ? (deltaKm / timeDeltaSec) * 3600 : 0;
+            const effectiveSpeedKmh = (speed !== null && speed >= 0) ? (speed * 3.6) : impliedSpeedKmh;
+
+            // Stationary check: vehicle stopped at lights or parked (speed < 3.2 km/h)
+            // GPS fixes drift within 3-10m while stationary; do NOT accumulate this noise!
+            const isVehicleStopped = effectiveSpeedKmh < 3.2;
+
+            // Teleportation / GPS jump filter (implied speed > 160 km/h)
+            const isImpossibleJump = timeDeltaSec > 0 && impliedSpeedKmh > 160;
+
+            if (isVehicleStopped || isImpossibleJump) {
+              if (now - lastMoveTime > 180000) {
+                setIsStationary(true);
+              }
+              // Smooth reference without adding fake distance
+              lastLat = latitude;
+              lastLon = longitude;
+              return;
+            }
+
+            // Real movement: require displacement exceeding accuracy noise (at least 15m or 85% of accuracy)
+            const minMovementKm = Math.max(0.015, (accuracy * 0.85) / 1000);
+            const minMovementInUnit = distanceUnit === 'mi' ? minMovementKm * 0.621371 : minMovementKm;
+
+            if (delta >= minMovementInUnit && effectiveSpeedKmh >= 3.2) {
+              lastMoveTime = now;
               setIsStationary(false);
 
-              setTrackedGpsDistance((prev) => {
-                const updated = prev + delta;
-                setActiveTrip((curr) => curr ? { ...curr, distance: updated } : null);
-                return updated;
-              });
+              if (!isNativeAndroid) {
+                // Apply subtle road curvature / micro-jitter compensation (0.985)
+                const smoothedDelta = delta * 0.985;
+                setTrackedGpsDistance((prev) => {
+                  const updated = Math.round((prev + smoothedDelta) * 100) / 100;
+                  setActiveTrip((curr) => {
+                    if (!curr) return null;
+                    const existingCoords = curr.routeCoordinates || [];
+                    const lastCoord = existingCoords[existingCoords.length - 1];
+                    const shouldPush = !lastCoord || calculateDistance(lastCoord[0], lastCoord[1], latitude, longitude, distanceUnit) > 0.01;
+                    return {
+                      ...curr,
+                      distance: updated,
+                      routeCoordinates: shouldPush ? [...existingCoords, [latitude, longitude]] : existingCoords
+                    };
+                  });
+                  return updated;
+                });
+              } else {
+                setActiveTrip((curr) => {
+                  if (!curr) return null;
+                  const existingCoords = curr.routeCoordinates || [];
+                  const lastCoord = existingCoords[existingCoords.length - 1];
+                  const shouldPush = !lastCoord || calculateDistance(lastCoord[0], lastCoord[1], latitude, longitude, distanceUnit) > 0.01;
+                  return shouldPush ? { ...curr, routeCoordinates: [...existingCoords, [latitude, longitude]] } : curr;
+                });
+              }
 
               lastLat = latitude;
               lastLon = longitude;
-            } else {
-              // Stationary check: no movement for 3 minutes
-              if (Date.now() - lastMoveTime > 180000) {
-                setIsStationary(true);
-              }
             }
           } else {
             lastLat = latitude;
             lastLon = longitude;
+            lastMoveTime = Date.now();
           }
         },
         (err) => {
@@ -735,9 +1050,11 @@ export default function App() {
     return () => {
       clearInterval(timerInterval);
       clearInterval(geocodeInterval);
+      clearInterval(nativePollInterval);
       if (watchId !== null && navigator.geolocation) {
         navigator.geolocation.clearWatch(watchId);
       }
+      stopBackgroundGpsKeepAlive();
       releaseScreenWakeLock();
       setIsWakeLockActive(false);
     };
@@ -770,6 +1087,15 @@ export default function App() {
       updateVehiclesList(data.vehicle);
     }
 
+    const hwConfig = getStoredHomeWorkConfig();
+    const isHome = isLocationMatch(data.startLocation, hwConfig.home);
+    const resolvedType = (isHome && hwConfig.autoDetectHomeAsPersonal && !hwConfig.itinerantWorkerMode)
+      ? 'personal'
+      : data.tripType;
+    const initialCoords: [number, number][] = (data.startLocation.latitude && data.startLocation.longitude)
+      ? [[data.startLocation.latitude, data.startLocation.longitude]]
+      : [];
+
     const newTrip: Trip = {
       id: crypto.randomUUID(),
       start: {
@@ -779,12 +1105,13 @@ export default function App() {
       },
       distance: 0,
       status: 'active',
-      tripType: data.tripType,
+      tripType: resolvedType,
       clientName: data.clientName,
-      notes: data.notes,
+      notes: data.notes || (resolvedType === 'personal' && isHome ? 'Personal: Trip from Home' : ''),
       registrationNumber: data.vehicle,
       trackingMode: 'gps',
-      startLocation: data.startLocation
+      startLocation: data.startLocation,
+      routeCoordinates: initialCoords
     };
 
     setTrackedGpsDistance(0);
@@ -798,10 +1125,18 @@ export default function App() {
     if (isPlaceholderAddress(data.startLocation?.address) && data.startLocation?.latitude && data.startLocation?.longitude && data.startLocation.latitude !== 0) {
       reverseGeocode(data.startLocation.latitude, data.startLocation.longitude).then(addr => {
         if (addr && !isPlaceholderAddress(addr)) {
+          const freshConfig = getStoredHomeWorkConfig();
+          const resolvedLoc = { ...data.startLocation, address: addr };
+          const isFreshHome = isLocationMatch(resolvedLoc, freshConfig.home);
           setActiveTrip(prev => {
             if (!prev) return null;
+            const updatedType = (isFreshHome && freshConfig.autoDetectHomeAsPersonal && !freshConfig.itinerantWorkerMode)
+              ? 'personal'
+              : prev.tripType;
             return {
               ...prev,
+              tripType: updatedType,
+              notes: prev.notes || (updatedType === 'personal' && isFreshHome ? 'Personal: Trip from Home' : prev.notes),
               startLocation: { ...prev.startLocation!, address: addr },
               start: { ...prev.start, location: prev.start.location ? { ...prev.start.location, address: addr } : undefined }
             };
@@ -859,9 +1194,35 @@ export default function App() {
   };
 
   const handleSaveGpsTrip = (completedTrip: Trip) => {
+    if (pendingDisconnectTimerRef.current) {
+      clearTimeout(pendingDisconnectTimerRef.current);
+      pendingDisconnectTimerRef.current = null;
+    }
+    isDisconnectPendingRef.current = false;
+
     setShowGpsEnd(false);
+
+    // Enforce ATO Rule: If this trip is from or to Home and autoDetectHomeAsPersonal is active, classify as Personal!
+    const hwConfig = getStoredHomeWorkConfig();
+    const hwEval = evaluateTripPurpose(
+      completedTrip.startLocation || completedTrip.start?.location,
+      completedTrip.endLocation || completedTrip.end?.location,
+      hwConfig
+    );
+    let finalTripType = completedTrip.tripType || 'work';
+    let finalNotes = completedTrip.notes;
+    if (hwEval.isHomeTrip && hwConfig.autoDetectHomeAsPersonal && !hwConfig.itinerantWorkerMode) {
+      finalTripType = 'personal';
+      if (!finalNotes || finalNotes === 'General Business') {
+        finalNotes = hwEval.reason || 'Personal: Trip to/from Home';
+      }
+    }
+
     const tripToSave: Trip = {
       ...completedTrip,
+      tripType: finalTripType,
+      notes: finalNotes,
+      routeCoordinates: completedTrip.routeCoordinates || activeTrip?.routeCoordinates,
       verificationStatus: completedTrip.verificationStatus || 'pending'
     };
     const cleanHistory = history.filter(t => !t.id.startsWith('demo-'));
@@ -885,14 +1246,158 @@ export default function App() {
     }
   };
 
+  const executeFinalizeBluetoothTrip = async () => {
+    const currentActive = activeTripRef.current;
+    if (!currentActive) return;
+
+    if (currentActive.trackingMode === 'gps') {
+      const cfg = bluetoothConfigRef.current;
+      if (cfg.autoEndTrip) {
+        let bestDist = trackedGpsDistanceRef.current;
+        if (typeof (window as any).AndroidBridge?.getTrackedDistanceKm === 'function') {
+          try {
+            const nativeKm = (window as any).AndroidBridge.getTrackedDistanceKm();
+            if (typeof nativeKm === 'number' && nativeKm > 0) {
+              const unitDist = distanceUnit === 'mi' ? nativeKm * 0.621371 : nativeKm;
+              bestDist = Math.max(bestDist, unitDist);
+            }
+          } catch (e) {}
+        }
+        const finalDist = Math.round(bestDist * 10) / 10;
+        const currentLoc = currentGpsLocationRef.current;
+
+        // Discard 0 km accidental ignition cycles (< 60 seconds total duration, 0 km driven)
+        const startTimeMs = new Date(currentActive.start.timestamp).getTime();
+        const durationSec = Math.round((Date.now() - startTimeMs) / 1000);
+        if (finalDist === 0 && durationSec < 60) {
+          console.log("Ignition cycle false start (0.0 km, <60s) discarded cleanly without error.");
+          setActiveTrip(null);
+          setTrackedGpsDistance(0);
+          return;
+        }
+
+        const endOdo = currentActive.start.value + Math.round(finalDist);
+        let endAddr = currentLoc?.address;
+        if ((!endAddr || isPlaceholderAddress(endAddr)) && currentLoc && currentLoc.latitude !== 0) {
+          try {
+            endAddr = await reverseGeocode(currentLoc.latitude, currentLoc.longitude);
+          } catch (e) {}
+        }
+
+        // Ensure start location address is resolved before saving
+        let startLocToSave = currentActive.startLocation || currentActive.start.location;
+        let startAddr = startLocToSave?.address;
+        if ((!startAddr || isPlaceholderAddress(startAddr)) && startLocToSave && startLocToSave.latitude && startLocToSave.longitude && startLocToSave.latitude !== 0) {
+          try {
+            const resolvedStart = await reverseGeocode(startLocToSave.latitude, startLocToSave.longitude);
+            if (resolvedStart && !isPlaceholderAddress(resolvedStart)) {
+              startAddr = resolvedStart;
+            }
+          } catch (e) {
+            console.warn('Could not reverse geocode start location on auto trip end', e);
+          }
+        }
+
+        if (startLocToSave && startAddr) {
+          startLocToSave = { ...startLocToSave, address: startAddr };
+        }
+
+        const endPointToSave = currentLoc ? { ...currentLoc, address: endAddr } : undefined;
+
+        // Auto-detect trip purpose: ATO rule for Home trips = Personal
+        const hwConfig = getStoredHomeWorkConfig();
+        const hwEval = evaluateTripPurpose(startLocToSave, endPointToSave, hwConfig);
+        let finalTripType = currentActive.tripType || 'work';
+        let finalNotes = currentActive.notes;
+
+        if (hwEval.recommendedType) {
+          finalTripType = hwEval.recommendedType;
+          if (!finalNotes && hwEval.reason) {
+            finalNotes = hwEval.reason;
+          }
+        }
+
+        const completedTrip: Trip = {
+          ...currentActive,
+          status: 'completed',
+          distance: finalDist,
+          tripType: finalTripType,
+          notes: finalNotes,
+          start: {
+            ...currentActive.start,
+            location: startLocToSave
+          },
+          startLocation: startLocToSave,
+          end: {
+            value: endOdo,
+            timestamp: new Date().toISOString(),
+            location: endPointToSave
+          },
+          endLocation: endPointToSave
+        };
+
+        handleSaveGpsTrip(completedTrip);
+        playTripEndTone();
+        triggerHaptic('stop');
+
+        const disconnectMsg = (hwEval.isHomeTrip && hwConfig.autoDetectHomeAsPersonal)
+          ? `🚗 Car Disconnected — Saved as Personal (Home Commute, ${finalDist} ${distanceUnit})`
+          : `🚗 Car Disconnected — Trip saved (${finalDist} ${distanceUnit})`;
+        showNotification(disconnectMsg, 'success');
+
+        // Check if vehicle has reached monthly calibration threshold
+        const targetVehicle = completedTrip.registrationNumber || cfg.vehicleReg || vehicles[0];
+        if (targetVehicle) {
+          const calibStatus = getVehicleCalibrationStatus(targetVehicle, history);
+          if (calibStatus.isOverdue) {
+            setTimeout(() => {
+              sendCalibrationReminderNotification(targetVehicle, calibStatus.daysSinceLastCalibration);
+              showNotification(
+                `⚠️ ${targetVehicle} is due for monthly odometer calibration (${calibStatus.daysSinceLastCalibration} days since last sync)`,
+                'error'
+              );
+            }, 1200);
+          }
+        }
+      } else {
+        handleGpsEndTrigger();
+        showNotification("🚗 Car Disconnected — Review and save your trip", "success");
+
+        const targetVehicle = currentActive.registrationNumber || cfg.vehicleReg || vehicles[0];
+        if (targetVehicle) {
+          const calibStatus = getVehicleCalibrationStatus(targetVehicle, history);
+          if (calibStatus.isOverdue) {
+            setTimeout(() => {
+              sendCalibrationReminderNotification(targetVehicle, calibStatus.daysSinceLastCalibration);
+            }, 1200);
+          }
+        }
+      }
+    } else {
+      handleEndTripClick();
+    }
+  };
+
   const handleStartBluetoothTrip = async (customVehicle?: string, triggeredByDevice?: string, macAddress?: string) => {
     if (passengerMode) {
       showNotification("Passenger Mode is active. Auto-tracking skipped to prevent logging passenger travel.", "error");
       return;
     }
 
-    if (activeTrip) {
-      showNotification("A trip is already currently active.", "success");
+    // 1. If an engine crank disconnect grace period was counting down, cancel it immediately!
+    // The car engine has successfully started and Bluetooth has re-established.
+    if (pendingDisconnectTimerRef.current) {
+      clearTimeout(pendingDisconnectTimerRef.current);
+      pendingDisconnectTimerRef.current = null;
+      isDisconnectPendingRef.current = false;
+      console.log("🚗 Bluetooth re-established during engine start/crank grace period. Drive continuing seamlessly without error.");
+      showNotification("🚗 Bluetooth re-established — engine running, drive continuing seamlessly.", "success");
+      return;
+    }
+
+    // 2. If already tracking, ignore redundant/reconnection connect signals quietly without showing error
+    if (activeTripRef.current) {
+      console.log("Bluetooth connect signal received while drive is already active. Ignoring duplicate without error.");
       return;
     }
 
@@ -955,9 +1460,9 @@ export default function App() {
         // Will be updated via background resolution
       }
 
-      // Check if starting at Home: auto-detect as 'personal' under ATO commute rules
+      // Check if starting at Home: auto-detect as 'personal' under ATO commute rules (unless itinerant worker mode is enabled)
       const hwConfig = getStoredHomeWorkConfig();
-      if (hwConfig.autoDetectHomeAsPersonal && isLocationMatch(startLoc, hwConfig.home)) {
+      if (hwConfig.autoDetectHomeAsPersonal && !hwConfig.itinerantWorkerMode && isLocationMatch(startLoc, hwConfig.home)) {
         targetTripType = 'personal';
       }
 
@@ -977,7 +1482,7 @@ export default function App() {
           setCurrentGpsLocation(prev => prev ? { ...prev, address: addr } : freshResolvedLoc);
           setActiveTrip(prev => {
             if (!prev) return null;
-            const updatedType = (freshEval.isHomeTrip && freshConfig.autoDetectHomeAsPersonal)
+            const updatedType = (freshEval.isHomeTrip && freshConfig.autoDetectHomeAsPersonal && !freshConfig.itinerantWorkerMode)
               ? 'personal'
               : prev.tripType;
             return {
@@ -1034,123 +1539,49 @@ export default function App() {
     triggerHaptic('start');
 
     const hwConfigOnStart = getStoredHomeWorkConfig();
-    const isHomeStart = hwConfigOnStart.autoDetectHomeAsPersonal && isLocationMatch(startLoc, hwConfigOnStart.home);
+    const isHomeStart = hwConfigOnStart.autoDetectHomeAsPersonal && !hwConfigOnStart.itinerantWorkerMode && isLocationMatch(startLoc, hwConfigOnStart.home);
     const devLabel = matchedDeviceName ? ` (${matchedDeviceName})` : '';
     const startMsg = isHomeStart
       ? `🚗 Connected to Car${devLabel}! Auto-tracking started for ${targetVehicle} (Home: Personal Commute)`
-      : `🚗 Connected to Car${devLabel}! Auto-tracking started for ${targetVehicle}`;
+      : hwConfigOnStart.itinerantWorkerMode && isLocationMatch(startLoc, hwConfigOnStart.home)
+        ? `🚗 Connected to Car${devLabel}! Auto-tracking started for ${targetVehicle} (Itinerant Worker Mode: Home travel claimable)`
+        : `🚗 Connected to Car${devLabel}! Auto-tracking started for ${targetVehicle}`;
     showNotification(startMsg, "success");
   };
 
-  const handleEndBluetoothTrip = async () => {
-    if (!activeTrip) {
-      showNotification("No active trip to end.", "error");
+  const handleEndBluetoothTrip = async (isForced: boolean = false) => {
+    // If no active trip, quietly return without showing any error alert
+    if (!activeTripRef.current) {
       return;
     }
 
-    if (activeTrip.trackingMode === 'gps') {
-      if (bluetoothConfig.autoEndTrip) {
-        const finalDist = Math.round(trackedGpsDistance * 10) / 10;
-        const endOdo = activeTrip.start.value + Math.round(finalDist);
-        let endAddr = currentGpsLocation?.address;
-        if ((!endAddr || isPlaceholderAddress(endAddr)) && currentGpsLocation && currentGpsLocation.latitude !== 0) {
-          try {
-            endAddr = await reverseGeocode(currentGpsLocation.latitude, currentGpsLocation.longitude);
-          } catch (e) {}
-        }
+    const graceSeconds = bluetoothConfigRef.current.disconnectGracePeriodSeconds ?? 35;
 
-        // CRITICAL: Ensure start location address is resolved before saving
-        let startLocToSave = activeTrip.startLocation || activeTrip.start.location;
-        let startAddr = startLocToSave?.address;
-        if ((!startAddr || isPlaceholderAddress(startAddr)) && startLocToSave && startLocToSave.latitude && startLocToSave.longitude && startLocToSave.latitude !== 0) {
-          try {
-            const resolvedStart = await reverseGeocode(startLocToSave.latitude, startLocToSave.longitude);
-            if (resolvedStart && !isPlaceholderAddress(resolvedStart)) {
-              startAddr = resolvedStart;
-            }
-          } catch (e) {
-            console.warn('Could not reverse geocode start location on auto trip end', e);
-          }
-        }
-
-        if (startLocToSave && startAddr) {
-          startLocToSave = { ...startLocToSave, address: startAddr };
-        }
-
-        const endPointToSave = currentGpsLocation ? { ...currentGpsLocation, address: endAddr } : undefined;
-
-        // Auto-detect trip purpose: ATO rule for Home trips = Personal
-        const hwConfig = getStoredHomeWorkConfig();
-        const hwEval = evaluateTripPurpose(startLocToSave, endPointToSave, hwConfig);
-        let finalTripType = activeTrip.tripType || 'work';
-        let finalNotes = activeTrip.notes;
-
-        if (hwEval.recommendedType) {
-          finalTripType = hwEval.recommendedType;
-          if (!finalNotes && hwEval.reason) {
-            finalNotes = hwEval.reason;
-          }
-        }
-
-        const completedTrip: Trip = {
-          ...activeTrip,
-          status: 'completed',
-          distance: finalDist,
-          tripType: finalTripType,
-          notes: finalNotes,
-          start: {
-            ...activeTrip.start,
-            location: startLocToSave
-          },
-          startLocation: startLocToSave,
-          end: {
-            value: endOdo,
-            timestamp: new Date().toISOString(),
-            location: endPointToSave
-          },
-          endLocation: endPointToSave
-        };
-
-        handleSaveGpsTrip(completedTrip);
-        playTripEndTone();
-        triggerHaptic('stop');
-
-        const disconnectMsg = (hwEval.isHomeTrip && hwConfig.autoDetectHomeAsPersonal)
-          ? `🚗 Car Disconnected — Saved as Personal (Home Commute, ${finalDist} ${distanceUnit})`
-          : `🚗 Car Disconnected — Trip saved (${finalDist} ${distanceUnit})`;
-        showNotification(disconnectMsg, 'success');
-
-        // Check if vehicle has reached monthly calibration threshold
-        const targetVehicle = completedTrip.registrationNumber || bluetoothConfig.vehicleReg || vehicles[0];
-        if (targetVehicle) {
-          const calibStatus = getVehicleCalibrationStatus(targetVehicle, history);
-          if (calibStatus.isOverdue) {
-            setTimeout(() => {
-              sendCalibrationReminderNotification(targetVehicle, calibStatus.daysSinceLastCalibration);
-              showNotification(
-                `⚠️ ${targetVehicle} is due for monthly odometer calibration (${calibStatus.daysSinceLastCalibration} days since last sync)`,
-                'error'
-              );
-            }, 1200);
-          }
-        }
-      } else {
-        handleGpsEndTrigger();
-        showNotification("🚗 Car Disconnected — Review and save your trip", "success");
-
-        const targetVehicle = activeTrip.registrationNumber || bluetoothConfig.vehicleReg || vehicles[0];
-        if (targetVehicle) {
-          const calibStatus = getVehicleCalibrationStatus(targetVehicle, history);
-          if (calibStatus.isOverdue) {
-            setTimeout(() => {
-              sendCalibrationReminderNotification(targetVehicle, calibStatus.daysSinceLastCalibration);
-            }, 1200);
-          }
-        }
+    // If auto-disconnect happened and grace period is active, hold the trip before ending
+    // to absorb engine cranking / starter motor power drop when starting the car
+    if (!isForced && graceSeconds > 0) {
+      if (pendingDisconnectTimerRef.current) {
+        return; // Already holding grace period
       }
-    } else {
-      handleEndTripClick();
+
+      isDisconnectPendingRef.current = true;
+      console.log(`🛑 Bluetooth link dropped. Holding active drive for ${graceSeconds}s engine-crank grace period...`);
+
+      pendingDisconnectTimerRef.current = setTimeout(async () => {
+        pendingDisconnectTimerRef.current = null;
+        isDisconnectPendingRef.current = false;
+        await executeFinalizeBluetoothTrip();
+      }, graceSeconds * 1000);
+      return;
     }
+
+    // If forced (manual button) or grace period disabled: clear timer and finalize immediately
+    if (pendingDisconnectTimerRef.current) {
+      clearTimeout(pendingDisconnectTimerRef.current);
+      pendingDisconnectTimerRef.current = null;
+    }
+    isDisconnectPendingRef.current = false;
+    await executeFinalizeBluetoothTrip();
   };
 
   const handleOpenTripMap = (trip: Trip) => {
@@ -1181,9 +1612,41 @@ export default function App() {
   const updateVehiclesList = (reg: string) => {
     if (!reg) return;
     const upperReg = reg.toUpperCase();
-    if (!vehicles.includes(upperReg)) {
-      setVehicles(prev => [...prev, upperReg].sort());
-    }
+    if (upperReg === 'ABC-123' || upperReg === 'XYZ-999') return;
+    try {
+      localStorage.setItem('easylog_car_setup_completed', 'true');
+      const currentStored = localStorage.getItem(STORAGE_KEY_TRIPS);
+      if (currentStored) {
+        const parsed = JSON.parse(currentStored);
+        const nonDemo = Array.isArray(parsed) ? parsed.filter((t: Trip) => !t.id.startsWith('demo-')) : [];
+        localStorage.setItem(STORAGE_KEY_TRIPS, JSON.stringify(nonDemo));
+      } else {
+        localStorage.setItem(STORAGE_KEY_TRIPS, JSON.stringify([]));
+      }
+      const snapStored = localStorage.getItem('snaplog_trips');
+      if (snapStored) {
+        const parsed = JSON.parse(snapStored);
+        const nonDemo = Array.isArray(parsed) ? parsed.filter((t: Trip) => !t.id.startsWith('demo-')) : [];
+        localStorage.setItem('snaplog_trips', JSON.stringify(nonDemo));
+      }
+    } catch (e) {}
+
+    // Once a new car has been registered and setup, remove demo sample trips immediately!
+    setHistory(prev => {
+      const nonDemo = prev.filter(t => !t.id.startsWith('demo-'));
+      try {
+        localStorage.setItem(STORAGE_KEY_TRIPS, JSON.stringify(nonDemo));
+      } catch (e) {}
+      return nonDemo;
+    });
+
+    setVehicles(prev => {
+      const cleanPrev = prev.filter(v => v !== 'ABC-123' && v !== 'XYZ-999');
+      if (!cleanPrev.includes(upperReg)) {
+        return [...cleanPrev, upperReg].sort();
+      }
+      return cleanPrev;
+    });
   };
 
   const handleDeleteVehicle = (reg: string) => {
@@ -1420,6 +1883,12 @@ export default function App() {
   };
 
   const confirmAbortTrip = () => {
+    if (pendingDisconnectTimerRef.current) {
+      clearTimeout(pendingDisconnectTimerRef.current);
+      pendingDisconnectTimerRef.current = null;
+    }
+    isDisconnectPendingRef.current = false;
+
     setActiveTrip(null);
     setShowAbortConfirm(false);
     showNotification("Trip discarded successfully", "success");
@@ -1438,7 +1907,7 @@ export default function App() {
 
   const handleDeleteTrip = (tripId: string) => {
     const newHistory = history.filter(t => t.id !== tripId);
-    if (newHistory.length === 0) {
+    if (newHistory.length === 0 && !isCarRegisteredAndSetup()) {
        setHistory(DEMO_TRIPS);
     } else {
        setHistory(newHistory);
@@ -1507,12 +1976,24 @@ export default function App() {
       return;
     }
 
-    const totalDist = dateRangeTrips.reduce((acc, t) => acc + (t.distance || 0), 0);
-    const workDist = dateRangeTrips
+    // Separate actual driving travel from calibration alignment checkpoints
+    const isCalibRecord = (t: Trip) => !!t.isCalibration || 
+      t.clientName?.toLowerCase().includes('calibration') || 
+      t.clientName?.toLowerCase().includes('odometer baseline') ||
+      t.notes?.toLowerCase().includes('initial odometer baseline') ||
+      t.notes?.toLowerCase().includes('calibration baseline') ||
+      t.notes?.toLowerCase().includes('cluster alignment') ||
+      t.notes?.toLowerCase().includes('baseline calibration');
+
+    const actualDrivingTrips = dateRangeTrips.filter(t => !isCalibRecord(t));
+    const calibrationTrips = dateRangeTrips.filter(t => isCalibRecord(t));
+
+    const totalDist = actualDrivingTrips.reduce((acc, t) => acc + (t.distance || 0), 0);
+    const workDist = actualDrivingTrips
       .filter(t => (t.tripType || 'work') === 'work')
       .reduce((acc, t) => acc + (t.distance || 0), 0);
     const businessPercent = totalDist > 0 ? ((workDist / totalDist) * 100).toFixed(2) : '0.00';
-    const totalTrips = dateRangeTrips.length;
+    const totalTrips = actualDrivingTrips.length;
     const unitLabel = distanceUnit === 'km' ? 'km' : 'mi';
 
     const exportTrips = dateRangeTrips.filter(trip => {
@@ -1536,10 +2017,11 @@ export default function App() {
       `"LOGBOOK SUMMARY"`,
       `"Period: ${formatSummaryDate(startDate)} to ${formatSummaryDate(endDate)}"`,
       `"Vehicle: ${filterRego || 'All'}"`,
-      `"Total Trips: ${totalTrips}"`,
-      `"Total ${unitLabel === 'km' ? 'Km' : 'Mi'}: ${totalDist}"`,
-      `"Business ${unitLabel === 'km' ? 'Km' : 'Mi'}: ${workDist}"`,
+      `"Total Actual Driving Trips: ${totalTrips}"`,
+      `"Total Travelled ${unitLabel === 'km' ? 'Km' : 'Mi'}: ${totalDist}"`,
+      `"Business Travel ${unitLabel === 'km' ? 'Km' : 'Mi'}: ${workDist}"`,
       `"Business Use: ${businessPercent}%"`,
+      ...(calibrationTrips.length > 0 ? [`"Odometer Baseline & Calibration Syncs: ${calibrationTrips.length} (Kept separate from travelled distance)"`] : []),
       ""
     ].join('\n');
 
@@ -1554,9 +2036,11 @@ export default function App() {
         const escapedReg = trip.registrationNumber ? `"${trip.registrationNumber}"` : '';
         const escapedStartLoc = trip.startLocation?.address ? `"${trip.startLocation.address.replace(/"/g, '""')}"` : '';
         const escapedEndLoc = trip.endLocation?.address ? `"${trip.endLocation.address.replace(/"/g, '""')}"` : '';
-        const modeLabel = trip.isCalibration ? 'ATO Calibration' : (trip.trackingMode === 'gps' ? 'GPS' : 'Camera');
-        const calibPrefix = trip.isCalibration ? '[CALIBRATION SYNC] ' : '';
+        const isThisCalib = isCalibRecord(trip);
+        const modeLabel = isThisCalib ? 'ATO Calibration' : (trip.trackingMode === 'gps' ? 'GPS' : 'Camera');
+        const calibPrefix = isThisCalib ? '[CALIBRATION SYNC] ' : '';
         const finalEscapedNotes = `"${calibPrefix}${trip.notes ? trip.notes.replace(/"/g, '""') : ''}"`;
+        const distanceVal = isThisCalib ? 0 : (trip.distance || 0);
         
         return [
           `"${startDateObj.toLocaleDateString(locale)}"`,
@@ -1565,9 +2049,9 @@ export default function App() {
           endDateObj ? `"${endDateObj.toLocaleDateString(locale)}"` : '',
           endDateObj ? `"${endDateObj.toLocaleTimeString(locale, timeOpts)}"` : '',
           trip.end?.value || '',
-          trip.distance || 0,
+          distanceVal,
           escapedReg,
-          trip.tripType || 'work',
+          trip.isCalibration ? 'calibration_baseline' : (trip.tripType || 'work'),
           `"${modeLabel}"`,
           escapedClient,
           escapedStartLoc,
@@ -2100,6 +2584,8 @@ export default function App() {
           onViewMap={handleOpenTripMap}
           onViewAllMap={handleOpenAllTripsMap}
           onOpenVerificationQueue={() => setIsVerificationModalOpen(true)}
+          onUpdateTrip={handleSaveTrip}
+          showNotification={showNotification}
         />
 
         {/* Footer info & guide access */}
@@ -2289,6 +2775,18 @@ export default function App() {
           onSaveConfig={(newConfig) => {
             setBluetoothConfig(newConfig);
             saveBluetoothConfig(newConfig);
+            if (newConfig.vehicleReg || (newConfig.vehicleMappings && newConfig.vehicleMappings.length > 0)) {
+              try {
+                localStorage.setItem('easylog_car_setup_completed', 'true');
+              } catch (e) {}
+              setHistory(prev => {
+                const nonDemo = prev.filter(t => !t.id.startsWith('demo-'));
+                try {
+                  localStorage.setItem(STORAGE_KEY_TRIPS, JSON.stringify(nonDemo));
+                } catch (e) {}
+                return nonDemo;
+              });
+            }
           }}
           vehicles={vehicles}
           onAddVehicle={updateVehiclesList}

@@ -12,6 +12,7 @@ export const DEFAULT_BT_CONFIG: BluetoothConfig = {
   vehicleReg: '',
   defaultTripType: 'work',
   autoEndTrip: false,
+  disconnectGracePeriodSeconds: 35,
   vehicleMappings: []
 };
 
@@ -379,6 +380,175 @@ export function disconnectBleBeacon(): void {
 
 export function getActiveBleDeviceName(): string | null {
   return activeBleDevice ? activeBleDevice.name || 'Connected BLE Device' : null;
+}
+
+export const STORAGE_KEY_PAIRED_DEVICES = 'easylog_paired_bt_devices';
+
+export interface PairedDeviceInfo {
+  id?: string;
+  name: string;
+  macAddress: string;
+  isCurrentlyConnected?: boolean;
+  source?: 'android_system' | 'web_bluetooth' | 'saved_history';
+}
+
+/**
+ * Stores a paired or discovered Bluetooth device in local cache
+ */
+export function rememberPairedDevice(device: { name: string; macAddress?: string }): void {
+  if (!device.name || !device.name.trim()) return;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_PAIRED_DEVICES);
+    const list: PairedDeviceInfo[] = raw ? JSON.parse(raw) : [];
+    const cleanMac = device.macAddress ? normalizeMacAddress(device.macAddress) : generateDeviceHardwareMac(device.name);
+    
+    // Check if already in list
+    const existingIndex = list.findIndex(
+      d => (d.macAddress && normalizeMacAddress(d.macAddress) === cleanMac) ||
+           d.name.toLowerCase() === device.name.toLowerCase()
+    );
+
+    const entry: PairedDeviceInfo = {
+      name: device.name.trim(),
+      macAddress: cleanMac,
+      source: 'saved_history'
+    };
+
+    if (existingIndex >= 0) {
+      list[existingIndex] = { ...list[existingIndex], ...entry };
+    } else {
+      list.unshift(entry);
+    }
+
+    localStorage.setItem(STORAGE_KEY_PAIRED_DEVICES, JSON.stringify(list.slice(0, 30)));
+  } catch (e) {
+    console.warn('Failed to remember paired device', e);
+  }
+}
+
+/**
+ * Retrieves the device's real paired Bluetooth devices (from Android OS or Web Bluetooth)
+ */
+export async function getPairedBluetoothDevices(): Promise<PairedDeviceInfo[]> {
+  const devicesMap = new Map<string, PairedDeviceInfo>();
+
+  // 1. Android Native Bridge: Query bonded devices directly from Android OS
+  if (typeof window !== 'undefined' && (window as any).AndroidBridge?.getPairedDevices) {
+    try {
+      const raw = (window as any).AndroidBridge.getPairedDevices();
+      if (raw) {
+        const parsed: Array<{ name?: string; macAddress?: string }> = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (Array.isArray(parsed)) {
+          parsed.forEach((d) => {
+            if (d.name) {
+              const mac = d.macAddress ? normalizeMacAddress(d.macAddress) : generateDeviceHardwareMac(d.name);
+              devicesMap.set(mac || d.name.toLowerCase(), {
+                name: d.name,
+                macAddress: mac,
+                source: 'android_system'
+              });
+            }
+          });
+        }
+      }
+    } catch (e) {
+      console.warn('Failed to get paired devices from AndroidBridge', e);
+    }
+  }
+
+  // 2. Web Bluetooth: navigator.bluetooth.getDevices() if permitted by browser
+  if (typeof navigator !== 'undefined' && (navigator as any).bluetooth?.getDevices) {
+    try {
+      const webDevices = await (navigator as any).bluetooth.getDevices();
+      if (Array.isArray(webDevices)) {
+        webDevices.forEach((dev: any) => {
+          if (dev.name) {
+            const devId = dev.id || '';
+            const mac = devId.length >= 12 ? normalizeMacAddress(devId.slice(0, 12)) : generateDeviceHardwareMac(dev.name);
+            devicesMap.set(mac || dev.name.toLowerCase(), {
+              id: devId,
+              name: dev.name,
+              macAddress: mac,
+              source: 'web_bluetooth'
+            });
+          }
+        });
+      }
+    } catch (e) {
+      // getDevices may not be enabled or user hasn't granted persistent permission
+    }
+  }
+
+  // 3. Cached / previously allocated devices from local storage
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_PAIRED_DEVICES);
+    if (raw) {
+      const saved: PairedDeviceInfo[] = JSON.parse(raw);
+      if (Array.isArray(saved)) {
+        saved.forEach((d) => {
+          const key = d.macAddress ? normalizeMacAddress(d.macAddress) : d.name.toLowerCase();
+          if (!devicesMap.has(key)) {
+            devicesMap.set(key, { ...d, source: 'saved_history' });
+          }
+        });
+      }
+    }
+  } catch (e) {
+    console.warn('Failed to load saved paired devices', e);
+  }
+
+  // 4. Also include any devices from existing vehicle mappings
+  const config = getStoredBluetoothConfig();
+  if (config.vehicleMappings) {
+    config.vehicleMappings.forEach((m) => {
+      if (m.deviceName) {
+        const key = m.deviceMacAddress ? normalizeMacAddress(m.deviceMacAddress) : m.deviceName.toLowerCase();
+        if (!devicesMap.has(key)) {
+          devicesMap.set(key, {
+            name: m.deviceName,
+            macAddress: m.deviceMacAddress || generateDeviceHardwareMac(m.deviceName),
+            source: 'saved_history'
+          });
+        }
+      }
+    });
+  }
+
+  return Array.from(devicesMap.values());
+}
+
+/**
+ * Checks if there is an active connected Bluetooth device right now
+ */
+export function getActiveConnectedBluetoothDevice(): { name: string; macAddress: string } | null {
+  // 1. Check AndroidBridge for active connected device
+  if (typeof window !== 'undefined' && (window as any).AndroidBridge?.getActiveConnectedDevice) {
+    try {
+      const raw = (window as any).AndroidBridge.getActiveConnectedDevice();
+      if (raw) {
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (parsed?.name) {
+          return {
+            name: parsed.name,
+            macAddress: parsed.macAddress ? normalizeMacAddress(parsed.macAddress) : generateDeviceHardwareMac(parsed.name)
+          };
+        }
+      }
+    } catch (e) {
+      console.warn('Error reading active device from AndroidBridge', e);
+    }
+  }
+
+  // 2. Check active BLE device
+  if (activeBleDevice?.name) {
+    const id = activeBleDevice.id || '';
+    return {
+      name: activeBleDevice.name,
+      macAddress: id.length >= 12 ? normalizeMacAddress(id.slice(0, 12)) : generateDeviceHardwareMac(activeBleDevice.name)
+    };
+  }
+
+  return null;
 }
 
 /**

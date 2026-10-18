@@ -56,13 +56,52 @@ async function startServer() {
       return res.json({ address: serverGeocodeCache.get(cacheKey) });
     }
 
-    // Provider 1: OpenStreetMap Nominatim
+    // Provider 1: ArcGIS World Geocoding Service (high-accuracy street and rooftop addresses)
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 3000);
+
+      const arcRes = await fetch(
+        `https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/reverseGeocode?location=${lon},${lat}&f=json`,
+        { signal: controller.signal }
+      );
+      clearTimeout(timeoutId);
+
+      if (arcRes.ok) {
+        const arcData = await arcRes.json();
+        const a = arcData?.address;
+        if (a) {
+          const street = a.Address || '';
+          const neighborhood = a.Neighborhood || a.District || a.City || '';
+          const state = a.RegionAbbr || (a.Region ? a.Region.substring(0, 3).toUpperCase() : '');
+
+          let formatted = '';
+          if (street && neighborhood) {
+            formatted = state ? `${street}, ${neighborhood} ${state}` : `${street}, ${neighborhood}`;
+          } else if (a.Match_addr) {
+            const parts = a.Match_addr.split(',').map((p: string) => p.trim());
+            formatted = parts.length >= 2 ? `${parts[0]}, ${parts[1]}` : a.Match_addr;
+          } else if (street) {
+            formatted = state ? `${street}, ${state}` : street;
+          }
+
+          if (formatted) {
+            serverGeocodeCache.set(cacheKey, formatted);
+            return res.json({ address: formatted, provider: 'arcgis' });
+          }
+        }
+      }
+    } catch (arcErr) {
+      console.warn("ArcGIS reverse geocode error:", arcErr);
+    }
+
+    // Provider 2: OpenStreetMap Nominatim (zoom=18 for exact street address)
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 3500);
 
       const response = await fetch(
-        `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lon}&zoom=17&addressdetails=1`,
+        `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lon}&zoom=18&addressdetails=1`,
         {
           signal: controller.signal,
           headers: {
@@ -81,22 +120,27 @@ async function startServer() {
 
         if (addr) {
           const houseNumber = addr.house_number || '';
-          const road = addr.road || addr.street || addr.pedestrian || addr.suburb || addr.neighbourhood || '';
-          const streetPart = houseNumber && road ? `${houseNumber} ${road}` : road;
-          const suburbOrCity = addr.suburb || addr.city || addr.town || addr.village || addr.municipality || '';
-          const state = addr.state ? addr.state.substring(0, 3).toUpperCase() : '';
+          const road = addr.road || addr.street || addr.residential || addr.pedestrian || addr.highway || '';
+          const streetPart = houseNumber && road ? `${houseNumber} ${road}` : (road || houseNumber);
+          const suburbOrCity = addr.suburb || addr.neighbourhood || addr.city_district || addr.town || addr.village || addr.city || addr.municipality || '';
+          const state = addr.state_code || (addr.state ? addr.state.substring(0, 3).toUpperCase() : '');
 
           if (streetPart && suburbOrCity) {
-            formatted = `${streetPart}, ${suburbOrCity}`;
+            formatted = state ? `${streetPart}, ${suburbOrCity} ${state}` : `${streetPart}, ${suburbOrCity}`;
           } else if (streetPart) {
-            formatted = streetPart;
+            formatted = state ? `${streetPart}, ${state}` : streetPart;
           } else if (suburbOrCity) {
             formatted = state ? `${suburbOrCity}, ${state}` : suburbOrCity;
           }
         }
 
         if (!formatted && data.display_name) {
-          formatted = data.display_name.split(',').slice(0, 2).join(',').trim();
+          const parts = data.display_name.split(',').map((p: string) => p.trim());
+          if (parts.length >= 3) {
+            formatted = `${parts[0]} ${parts[1]}, ${parts[2]}`;
+          } else {
+            formatted = parts.slice(0, 2).join(', ');
+          }
         }
 
         if (formatted) {
@@ -108,7 +152,45 @@ async function startServer() {
       console.warn("Nominatim reverse geocode error:", nomErr);
     }
 
-    // Provider 2: BigDataCloud free client-side reverse geocoding API fallback
+    // Provider 2: Photon OSM Geocoder (Fast street-level reverse geocoding)
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 2500);
+
+      const photonRes = await fetch(
+        `https://photon.komoot.io/reverse?lat=${lat}&lon=${lon}`,
+        { signal: controller.signal }
+      );
+      clearTimeout(timeoutId);
+
+      if (photonRes.ok) {
+        const pData = await photonRes.json();
+        const feature = pData?.features?.[0]?.properties;
+        if (feature) {
+          const hNumber = feature.housenumber || '';
+          const street = feature.street || feature.name || '';
+          const streetPart = hNumber && street ? `${hNumber} ${street}` : (street || hNumber);
+          const cityOrDistrict = feature.district || feature.locality || feature.city || '';
+          const state = feature.state ? feature.state.substring(0, 3).toUpperCase() : '';
+
+          let formatted = '';
+          if (streetPart && cityOrDistrict) {
+            formatted = state ? `${streetPart}, ${cityOrDistrict} ${state}` : `${streetPart}, ${cityOrDistrict}`;
+          } else if (streetPart) {
+            formatted = streetPart;
+          }
+
+          if (formatted) {
+            serverGeocodeCache.set(cacheKey, formatted);
+            return res.json({ address: formatted, provider: 'photon' });
+          }
+        }
+      }
+    } catch (photonErr) {
+      console.warn("Photon geocoder error:", photonErr);
+    }
+
+    // Provider 3: BigDataCloud free client-side reverse geocoding API fallback
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 3000);
@@ -122,12 +204,18 @@ async function startServer() {
       if (bdcResponse.ok) {
         const bdc = await bdcResponse.json();
         const locality = bdc.locality || bdc.city || '';
-        const principalSubdiv = bdc.principalSubdivision || '';
-        const street = bdc.localityInfo?.administrative?.[bdc.localityInfo.administrative.length - 1]?.name || '';
+        const principalSubdiv = bdc.principalSubdivision ? bdc.principalSubdivision.substring(0, 3).toUpperCase() : '';
+        
+        // Find road from informative or administrative layers
+        const roadInfo = bdc.localityInfo?.informative?.find(
+          (item: any) => item.description?.toLowerCase().includes('road') || item.description?.toLowerCase().includes('street')
+        )?.name || '';
+
+        const street = roadInfo || (bdc.localityInfo?.administrative?.find((item: any) => item.order >= 8)?.name || '');
 
         let formatted = '';
-        if (street && locality && street !== locality) {
-          formatted = `${street}, ${locality}`;
+        if (street && locality && street.toLowerCase() !== locality.toLowerCase()) {
+          formatted = principalSubdiv ? `${street}, ${locality} ${principalSubdiv}` : `${street}, ${locality}`;
         } else if (locality) {
           formatted = principalSubdiv ? `${locality}, ${principalSubdiv}` : locality;
         } else if (bdc.countryName) {

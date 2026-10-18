@@ -19,7 +19,8 @@ export const DEFAULT_HOME_WORK_CONFIG: HomeWorkConfig = {
     radiusMeters: 250
   },
   autoDetectHomeAsPersonal: true,
-  autoDetectWorkAsBusiness: true
+  autoDetectWorkAsBusiness: true,
+  itinerantWorkerMode: false
 };
 
 export function getStoredHomeWorkConfig(): HomeWorkConfig {
@@ -28,9 +29,23 @@ export function getStoredHomeWorkConfig(): HomeWorkConfig {
     const raw = localStorage.getItem(STORAGE_KEY_HOME_WORK) || localStorage.getItem(LEGACY_STORAGE_KEY_HOME_WORK);
     if (raw) {
       const parsed = JSON.parse(raw);
+      let itinerantMode = parsed.itinerantWorkerMode;
+      if (typeof itinerantMode !== 'boolean') {
+        try {
+          const wpRaw = localStorage.getItem('easylog_work_profile_config');
+          if (wpRaw) {
+            const wp = JSON.parse(wpRaw);
+            if (typeof wp.itinerantWorkerMode === 'boolean') {
+              itinerantMode = wp.itinerantWorkerMode;
+            }
+          }
+        } catch {}
+      }
+
       return {
         ...DEFAULT_HOME_WORK_CONFIG,
         ...parsed,
+        itinerantWorkerMode: itinerantMode !== undefined ? itinerantMode : DEFAULT_HOME_WORK_CONFIG.itinerantWorkerMode,
         home: {
           ...DEFAULT_HOME_WORK_CONFIG.home,
           ...(parsed.home || {})
@@ -40,6 +55,20 @@ export function getStoredHomeWorkConfig(): HomeWorkConfig {
           ...(parsed.work || {})
         }
       };
+    } else {
+      // Check if work profile has set itinerant mode
+      try {
+        const wpRaw = localStorage.getItem('easylog_work_profile_config');
+        if (wpRaw) {
+          const wp = JSON.parse(wpRaw);
+          if (typeof wp.itinerantWorkerMode === 'boolean') {
+            return {
+              ...DEFAULT_HOME_WORK_CONFIG,
+              itinerantWorkerMode: wp.itinerantWorkerMode
+            };
+          }
+        }
+      } catch {}
     }
   } catch (e) {
     console.warn('Failed to parse home/work config from localStorage', e);
@@ -52,6 +81,19 @@ export function saveHomeWorkConfig(config: HomeWorkConfig): void {
   try {
     localStorage.setItem(STORAGE_KEY_HOME_WORK, JSON.stringify(config));
     window.dispatchEvent(new CustomEvent('easylog_homework_updated', { detail: config }));
+
+    // Keep work profile itinerant flag in sync
+    try {
+      const wpRaw = localStorage.getItem('easylog_work_profile_config');
+      if (wpRaw) {
+        const wp = JSON.parse(wpRaw);
+        if (wp.itinerantWorkerMode !== config.itinerantWorkerMode) {
+          wp.itinerantWorkerMode = config.itinerantWorkerMode;
+          localStorage.setItem('easylog_work_profile_config', JSON.stringify(wp));
+          window.dispatchEvent(new CustomEvent('easylog_work_profile_updated', { detail: wp }));
+        }
+      }
+    } catch {}
   } catch (e) {
     console.error('Failed to save home/work config', e);
   }
@@ -108,44 +150,74 @@ export function isLocationMatch(
       target.latitude,
       target.longitude
     );
-    const threshold = target.radiusMeters || 250;
+    const threshold = target.radiusMeters || 300; // Generous 300m GPS geofence threshold
     if (distMeters <= threshold) {
       return true;
     }
   }
 
+  // Helper to normalize street and road names
+  const normalizeAddress = (str: string) => {
+    return str
+      .toLowerCase()
+      .replace(/\bstreet\b/g, 'st')
+      .replace(/\broad\b/g, 'rd')
+      .replace(/\bavenue\b/g, 'ave')
+      .replace(/\bdrive\b/g, 'dr')
+      .replace(/\bboulevard\b/g, 'blvd')
+      .replace(/\bcourt\b/g, 'ct')
+      .replace(/\blane\b/g, 'ln')
+      .replace(/\bplace\b/g, 'pl')
+      .replace(/\bterrace\b/g, 'tce')
+      .replace(/\bclose\b/g, 'cl')
+      .replace(/\bway\b/g, 'way')
+      .replace(/\bcrescent\b/g, 'cres')
+      .replace(/\bparade\b/g, 'pde')
+      .replace(/\bhighway\b/g, 'hwy')
+      .replace(/[^\w\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  };
+
   // 2. Address text / snippet comparison
   if (point.address && target.address) {
-    const cleanPoint = point.address.toLowerCase().trim();
-    const cleanTarget = target.address.toLowerCase().trim();
+    const cleanPoint = normalizeAddress(point.address);
+    const cleanTarget = normalizeAddress(target.address);
 
     // Exact or direct substring match
     if (cleanPoint.includes(cleanTarget) || cleanTarget.includes(cleanPoint)) {
       return true;
     }
 
-    // Street token overlap (e.g. "12 Elm St" in "12 Elm Street, Richmond VIC 3121")
+    // Extract house/building number if present (e.g. "42" in "42 George St")
+    const pointNumMatch = cleanPoint.match(/\b\d+\b/);
+    const targetNumMatch = cleanTarget.match(/\b\d+\b/);
+
     const targetTokens = cleanTarget
-      .replace(/[^\w\s]/g, ' ')
-      .split(/\s+/)
-      .filter((w) => w.length >= 3 && !['street', 'road', 'avenue', 'drive', 'lane', 'close', 'court', 'drive'].includes(w));
-    
+      .split(' ')
+      .filter((w) => w.length >= 3 && !['australia', 'nsw', 'vic', 'qld', 'wa', 'sa', 'tas', 'act', 'nt'].includes(w));
+
     if (targetTokens.length > 0) {
       const matchCount = targetTokens.filter((token) => cleanPoint.includes(token)).length;
+      // If house number matches and at least 1 other token matches, it's a solid match
+      if (pointNumMatch && targetNumMatch && pointNumMatch[0] === targetNumMatch[0] && matchCount >= 1) {
+        return true;
+      }
       if (matchCount >= Math.min(2, targetTokens.length)) {
         return true;
       }
     }
   }
 
-  // 3. Name keyword heuristic (e.g. point address literally contains "Home" or "Office")
-  if (point.address && target.name) {
-    const lowerAddr = point.address.toLowerCase();
-    const lowerName = target.name.toLowerCase();
-    if (lowerName === 'home' && (lowerAddr.includes('home') || lowerAddr.includes('residence'))) {
+  // 3. Name keyword heuristic (e.g. point address literally contains "Home" or "Residence")
+  if (point.address) {
+    const lowerAddr = point.address.toLowerCase().trim();
+    const isTargetHome = !target.name || target.name.toLowerCase().includes('home') || (target.address && target.address.toLowerCase().includes('home'));
+    if (isTargetHome && (lowerAddr.includes('home') || lowerAddr.includes('residence') || lowerAddr === 'home' || lowerAddr.startsWith('home ') || lowerAddr.endsWith(' home'))) {
       return true;
     }
-    if ((lowerName.includes('work') || lowerName.includes('office')) && (lowerAddr.includes('office') || lowerAddr.includes('hq') || lowerAddr.includes('workplace'))) {
+    const isTargetWork = target.name?.toLowerCase().includes('work') || target.name?.toLowerCase().includes('office');
+    if (isTargetWork && (lowerAddr.includes('office') || lowerAddr.includes('hq') || lowerAddr.includes('workplace') || lowerAddr === 'work')) {
       return true;
     }
   }
@@ -171,7 +243,7 @@ export function evaluateTripPurpose(
   endLoc?: LocationPoint | null,
   config: HomeWorkConfig = getStoredHomeWorkConfig()
 ): TripPurposeEvaluation {
-  const { home, work, autoDetectHomeAsPersonal, autoDetectWorkAsBusiness } = config;
+  const { home, work, autoDetectHomeAsPersonal, autoDetectWorkAsBusiness, itinerantWorkerMode } = config;
 
   const startIsHome = isLocationMatch(startLoc, home);
   const endIsHome = isLocationMatch(endLoc, home);
@@ -182,33 +254,67 @@ export function evaluateTripPurpose(
   const isWorkTrip = startIsWork || endIsWork;
   const isCommute = (startIsHome && endIsWork) || (startIsWork && endIsHome);
 
-  // ATO Rule 1: Trips from or to Home are Personal (Commute between home and place of work is private)
+  // 1. Prioritize Auto-detect Home as Personal:
+  // When autoDetectHomeAsPersonal is enabled, any journey departing from or arriving at Home is classified as Personal (ATO Division 28)
   if (isHomeTrip && autoDetectHomeAsPersonal) {
-    let reason = 'Personal: Trip to or from Home';
-    let explanation = 'ATO Rule: Travel between home and a normal workplace is private commute travel and cannot be claimed.';
+    let reason = 'Personal: Trip to/from Home';
+    let explanation = 'ATO Division 28: Daily commuting or travel to and from your home is classified as non-deductible private travel.';
 
     if (isCommute) {
-      reason = 'Personal: Home ↔ Work Commute';
-      explanation = 'ATO Division 28: Daily commuting between your home and work base is classified as non-deductible private travel.';
+      reason = 'Personal: Home ↔ Work Base Commute';
+      explanation = 'ATO Division 28: Commuting between your home and work base is classified as non-deductible private travel.';
     } else if (startIsHome && endIsHome) {
       reason = 'Personal: Round-trip from Home';
       explanation = 'Trip commenced and finished at home.';
     } else if (startIsHome) {
       reason = 'Personal: Originating from Home';
-      explanation = 'Commencing travel from home is classified as personal by default under ATO record-keeping guidelines.';
+      explanation = 'Travel departing from home is classified as personal private travel under ATO record-keeping guidelines.';
     } else if (endIsHome) {
       reason = 'Personal: Returning to Home';
-      explanation = 'Returning home after work is classified as private commute.';
+      explanation = 'Travel terminating at home is classified as private commute.';
     }
 
     return {
       isHomeTrip: true,
-      isWorkTrip,
+      isWorkTrip: isWorkTrip,
       isCommute,
       recommendedType: 'personal',
       reason,
       ruleExplanation: explanation
     };
+  }
+
+  // 2. Itinerant Worker Mode (only when autoDetectHomeAsPersonal is explicitly turned off):
+  // Mobile/itinerant workers (e.g. Disability Support Workers, traveling trades) who opt out of auto-personal
+  if (isHomeTrip && itinerantWorkerMode && !autoDetectHomeAsPersonal) {
+    if (isCommute) {
+      return {
+        isHomeTrip: true,
+        isWorkTrip: true,
+        isCommute: true,
+        recommendedType: 'personal',
+        reason: 'Personal: Home ↔ Office Base Commute',
+        ruleExplanation: 'ATO TR 95/34: Travel between home and a fixed administrative base or office is non-deductible commuting.'
+      };
+    } else if (startIsHome && endIsHome) {
+      return {
+        isHomeTrip: true,
+        isWorkTrip: false,
+        isCommute: false,
+        recommendedType: 'personal',
+        reason: 'Personal: Round-trip from Home',
+        ruleExplanation: 'Trip commenced and finished at home.'
+      };
+    } else {
+      return {
+        isHomeTrip: true,
+        isWorkTrip: true,
+        isCommute: false,
+        recommendedType: 'work',
+        reason: startIsHome ? 'Work: Itinerant Travel from Home to Client' : 'Work: Itinerant Travel from Client to Home',
+        ruleExplanation: 'ATO TR 95/34 (Itinerant Worker Mode): Travel between home and client worksites without a fixed base is deductible work travel.'
+      };
+    }
   }
 
   // Rule 2: Travel to or from configured Work/Office (not involving Home) is Work

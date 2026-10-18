@@ -68,6 +68,72 @@ export const TripMapModal: React.FC<TripMapModalProps> = ({
   const [prediction, setPrediction] = useState<TripPrediction | null>(null);
   const [isPredicting, setIsPredicting] = useState(false);
   const [appliedPrediction, setAppliedPrediction] = useState(false);
+  const [actualRouteCoords, setActualRouteCoords] = useState<[number, number][] | null>(null);
+  const [isLoadingRoute, setIsLoadingRoute] = useState(false);
+
+  // Fetch actual road driving route via OSRM if routeCoordinates is missing
+  useEffect(() => {
+    if (!trip || !isOpen) {
+      setActualRouteCoords(null);
+      return;
+    }
+
+    if (trip.routeCoordinates && trip.routeCoordinates.length > 1) {
+      setActualRouteCoords(trip.routeCoordinates);
+      return;
+    }
+
+    const startLat = trip.startLocation?.latitude || trip.start?.location?.latitude;
+    const startLon = trip.startLocation?.longitude || trip.start?.location?.longitude;
+    const endLat = trip.endLocation?.latitude || trip.end?.location?.latitude;
+    const endLon = trip.endLocation?.longitude || trip.end?.location?.longitude;
+
+    if (
+      startLat &&
+      startLon &&
+      endLat &&
+      endLon &&
+      startLat !== 0 &&
+      startLon !== 0 &&
+      endLat !== 0 &&
+      endLon !== 0 &&
+      (Math.abs(startLat - endLat) > 0.0001 || Math.abs(startLon - endLon) > 0.0001)
+    ) {
+      let isCancelled = false;
+      setIsLoadingRoute(true);
+
+      const url = `https://router.project-osrm.org/route/v1/driving/${startLon},${startLat};${endLon},${endLat}?overview=full&geometries=geojson`;
+      fetch(url)
+        .then((res) => res.json())
+        .then((data) => {
+          if (!isCancelled && data?.routes?.[0]?.geometry?.coordinates) {
+            const coords: [number, number][] = data.routes[0].geometry.coordinates.map(
+              ([lon, lat]: [number, number]) => [lat, lon] as [number, number]
+            );
+            if (coords.length > 1) {
+              setActualRouteCoords(coords);
+              if (onUpdateTrip) {
+                onUpdateTrip({ ...trip, routeCoordinates: coords });
+              }
+            }
+          }
+        })
+        .catch((err) => {
+          console.warn('Could not fetch driving route polyline from OSRM:', err);
+        })
+        .finally(() => {
+          if (!isCancelled) {
+            setIsLoadingRoute(false);
+          }
+        });
+
+      return () => {
+        isCancelled = true;
+      };
+    } else {
+      setActualRouteCoords(null);
+    }
+  }, [trip?.id, isOpen, trip?.routeCoordinates]);
 
   // Run AI Predictive Tagging on trip load
   useEffect(() => {
@@ -263,16 +329,18 @@ export const TripMapModal: React.FC<TripMapModalProps> = ({
           .bindPopup(`<b>Destination</b><br>${trip.endLocation?.address || 'End Location'}<br>Odo: ${trip.end?.value || 'N/A'} ${distanceUnit}`);
       }
 
-      // Draw Route Polyline
-      if (trip.routeCoordinates && trip.routeCoordinates.length > 1) {
-        L.polyline(trip.routeCoordinates, {
-          color: '#4f46e5',
+      // Draw Route Polyline (Actual Road Route)
+      const routeToDraw = actualRouteCoords || (trip.routeCoordinates && trip.routeCoordinates.length > 1 ? trip.routeCoordinates : null);
+
+      if (routeToDraw && routeToDraw.length > 1) {
+        L.polyline(routeToDraw, {
+          color: trip.tripType === 'personal' ? '#10b981' : '#4f46e5',
           weight: 5,
-          opacity: 0.85,
+          opacity: 0.9,
           smoothFactor: 1
         }).addTo(markersLayer);
 
-        trip.routeCoordinates.forEach(coord => boundsCoords.push(coord));
+        routeToDraw.forEach(coord => boundsCoords.push(coord));
       } else if (startLat && startLon && endLat && endLon) {
         // Direct route representation
         L.polyline([[startLat, startLon], [endLat, endLon]], {
@@ -332,7 +400,7 @@ export const TripMapModal: React.FC<TripMapModalProps> = ({
         }
       }
     }
-  }, [isOpen, trip?.id, trip?.tripType, trip?.startLocation, trip?.endLocation, trip?.routeCoordinates, viewMode, allTrips]);
+  }, [isOpen, trip?.id, trip?.tripType, trip?.startLocation, trip?.endLocation, trip?.routeCoordinates, actualRouteCoords, viewMode, allTrips]);
 
   if (!isOpen || !trip) return null;
 
@@ -458,14 +526,26 @@ export const TripMapModal: React.FC<TripMapModalProps> = ({
             </button>
           </div>
 
-          {/* Quick Distance Floating Badge */}
-          <div className="absolute top-3 left-3 z-10 bg-black/75 backdrop-blur-md text-white px-3 py-1.5 rounded-xl shadow-lg border border-white/10 text-xs font-mono flex items-center space-x-1.5">
-            <span className="text-emerald-400 font-bold text-sm">
-              {trip.distance || 0}
-            </span>
-            <span className="text-gray-300 font-sans uppercase text-[10px]">
-              {distanceUnit}
-            </span>
+          {/* Quick Distance & Route Mode Floating Badge */}
+          <div className="absolute top-3 left-3 z-10 flex items-center space-x-2">
+            <div className="bg-black/75 backdrop-blur-md text-white px-3 py-1.5 rounded-xl shadow-lg border border-white/10 text-xs font-mono flex items-center space-x-1.5">
+              <span className="text-emerald-400 font-bold text-sm">
+                {trip.distance || 0}
+              </span>
+              <span className="text-gray-300 font-sans uppercase text-[10px]">
+                {distanceUnit}
+              </span>
+            </div>
+            {(actualRouteCoords || (trip.routeCoordinates && trip.routeCoordinates.length > 1)) && (
+              <div className="bg-indigo-900/90 backdrop-blur-md text-indigo-100 px-2.5 py-1.5 rounded-xl shadow-lg border border-indigo-400/30 text-[10px] font-bold flex items-center space-x-1">
+                <span>🛣️ Actual Road Route</span>
+              </div>
+            )}
+            {isLoadingRoute && (
+              <div className="bg-black/75 backdrop-blur-md text-gray-300 px-2.5 py-1.5 rounded-xl shadow-lg border border-white/10 text-[10px] flex items-center space-x-1 animate-pulse">
+                <span>Loading road route...</span>
+              </div>
+            )}
           </div>
         </div>
 

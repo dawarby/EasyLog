@@ -3,6 +3,7 @@ import { X, Navigation, Car, Briefcase, User, MapPin, Gauge, AlertCircle, Loader
 import { LocationPoint } from '../types';
 import { getCurrentPosition, reverseGeocode, playTripStartTone, triggerHaptic } from '../services/gpsService';
 import { getStoredHomeWorkConfig, isLocationMatch } from '../services/locationConfigService';
+import { getEnabledTripReasons } from '../services/tripReasonsService';
 
 interface GpsStartModalProps {
   isOpen: boolean;
@@ -35,6 +36,7 @@ export const GpsStartModal: React.FC<GpsStartModalProps> = ({
   const [tripType, setTripType] = useState<'work' | 'personal'>('work');
   const [clientName, setClientName] = useState<string>('');
   const [notes, setNotes] = useState<string>('');
+  const [quickReasons, setQuickReasons] = useState(() => getEnabledTripReasons());
   
   // GPS State
   const [isLocating, setIsLocating] = useState<boolean>(true);
@@ -71,10 +73,12 @@ export const GpsStartModal: React.FC<GpsStartModalProps> = ({
         setCurrentLocation(locPoint);
         setIsLocating(false);
 
-        // Auto-detect Home origin: if starting from Home, default to Personal (ATO Commute Rule)
+        // Auto-detect Home origin: if starting from Home and autoDetectHomeAsPersonal is active, default to Personal (ATO Commute Rule)
         const hwConfig = getStoredHomeWorkConfig();
         if (hwConfig.autoDetectHomeAsPersonal && isLocationMatch(locPoint, hwConfig.home)) {
           setTripType('personal');
+        } else if (hwConfig.itinerantWorkerMode && !hwConfig.autoDetectHomeAsPersonal && isLocationMatch(locPoint, hwConfig.home)) {
+          setTripType('work');
         } else if (hwConfig.autoDetectWorkAsBusiness && isLocationMatch(locPoint, hwConfig.work)) {
           setTripType('work');
         }
@@ -113,6 +117,7 @@ export const GpsStartModal: React.FC<GpsStartModalProps> = ({
 
     setClientName('');
     setNotes('');
+    setQuickReasons(getEnabledTripReasons());
     setShowManualLocation(false);
     acquireLocation(true);
   }, [isOpen, vehicles]);
@@ -403,16 +408,49 @@ export const GpsStartModal: React.FC<GpsStartModalProps> = ({
               />
             </div>
 
-            <div>
-              <label className="text-xs font-medium text-gray-600 mb-1 block">
-                Trip Notes / Reason (optional)
-              </label>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-medium text-gray-600 block">
+                  Trip Notes / Reason (optional)
+                </label>
+                {quickReasons.length > 0 && (
+                  <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-full border border-indigo-100">
+                    Easy Select
+                  </span>
+                )}
+              </div>
+
+              {/* Easy-Select Quick Reasons Chips */}
+              {quickReasons.length > 0 && (
+                <div className="bg-gray-50 border border-gray-200/90 rounded-xl p-2.5 space-y-1.5">
+                  <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">
+                    Tap to set trip reason:
+                  </span>
+                  <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pr-0.5">
+                    {quickReasons.map(r => (
+                      <button
+                        key={r.id}
+                        type="button"
+                        onClick={() => setNotes(r.label)}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-medium transition text-left border ${
+                          notes === r.label
+                            ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs font-bold'
+                            : 'bg-white hover:bg-indigo-50 text-gray-700 hover:text-indigo-900 border-gray-200'
+                        }`}
+                      >
+                        {r.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <input
                 type="text"
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
-                placeholder="e.g. Client consultation & site survey"
-                className="w-full px-3 py-2 text-sm bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                placeholder="e.g. Client Community Access, Transport to Appointment"
+                className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:ring-2 focus:ring-indigo-500 outline-none"
               />
             </div>
           </div>

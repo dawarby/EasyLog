@@ -47,12 +47,27 @@ import {
   Home,
   ShieldAlert,
   HelpCircle,
-  ChevronUp
+  ChevronUp,
+  Briefcase,
+  CheckSquare,
+  Tag,
+  ListFilter
 } from 'lucide-react';
-import { Backup, BluetoothConfig } from '../types';
+import { Backup, BluetoothConfig, WorkProfileType, TripReason, WorkProfileConfig } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
 import { HomeWorkLocationSettings } from './HomeWorkLocationSettings';
 import { isWebBluetoothSupported } from '../services/bluetoothService';
+import {
+  getStoredWorkProfileConfig,
+  saveWorkProfileConfig,
+  switchWorkProfile,
+  toggleTripReasonEnabled,
+  addCustomTripReason,
+  deleteCustomTripReason,
+  setItinerantWorkerMode,
+  WORK_PROFILES_METADATA
+} from '../services/tripReasonsService';
+import { getStoredHomeWorkConfig, saveHomeWorkConfig } from '../services/locationConfigService';
 import {
   queryAllPermissions,
   requestCameraPermission,
@@ -70,7 +85,7 @@ import {
   NotificationPreferences,
 } from '../services/pushNotificationService';
 
-export type SettingsTab = 'setup' | 'automation' | 'locations' | 'notifications' | 'data' | 'guide' | 'about';
+export type SettingsTab = 'setup' | 'reasons' | 'automation' | 'locations' | 'notifications' | 'data' | 'guide' | 'about';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -186,12 +201,80 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [notificationPrefs, setNotificationPrefs] = useState<NotificationPreferences>(getNotificationPreferences());
   const [testNotificationRunning, setTestNotificationRunning] = useState<string | null>(null);
 
+  // Work Profile & Customizable Trip Reasons
+  const [workProfile, setWorkProfile] = useState<WorkProfileConfig>(() => getStoredWorkProfileConfig());
+  const [customReasonInput, setCustomReasonInput] = useState('');
+  const [reasonFilter, setReasonFilter] = useState<'all' | 'enabled' | 'custom'>('all');
+
   useEffect(() => {
     if (isOpen) {
       setNotificationStatus(getNotificationStatus());
       setNotificationPrefs(getNotificationPreferences());
+      setWorkProfile(getStoredWorkProfileConfig());
     }
   }, [isOpen, activeWorkflowTab]);
+
+  const handleSwitchProfile = (type: WorkProfileType) => {
+    const updated = switchWorkProfile(type);
+    setWorkProfile(updated);
+    try {
+      const hwConfig = getStoredHomeWorkConfig();
+      saveHomeWorkConfig({ ...hwConfig, itinerantWorkerMode: updated.itinerantWorkerMode });
+    } catch (e) {}
+    showNotification?.(`Switched to ${WORK_PROFILES_METADATA[type].title}`, 'success');
+  };
+
+  const handleToggleReason = (reasonId: string, currentVal: boolean) => {
+    const updated = toggleTripReasonEnabled(reasonId, !currentVal);
+    setWorkProfile(updated);
+  };
+
+  const handleAddCustomReason = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!customReasonInput.trim()) return;
+    const updated = addCustomTripReason(customReasonInput.trim());
+    setWorkProfile(updated);
+    setCustomReasonInput('');
+    showNotification?.('Added custom trip reason to quick select list!', 'success');
+  };
+
+  const handleDeleteReason = (reasonId: string) => {
+    const updated = deleteCustomTripReason(reasonId);
+    setWorkProfile(updated);
+    showNotification?.('Removed custom reason', 'success');
+  };
+
+  const handleToggleItinerant = (enabled: boolean) => {
+    const updated = setItinerantWorkerMode(enabled);
+    setWorkProfile(updated);
+    try {
+      const hwConfig = getStoredHomeWorkConfig();
+      saveHomeWorkConfig({ ...hwConfig, itinerantWorkerMode: enabled });
+    } catch (e) {}
+    showNotification?.(
+      enabled
+        ? '✅ Itinerant Worker Mode active: Trips from/to Home for work will NOT be automatically forced to personal (ATO TR 95/34).'
+        : 'Itinerant Worker Mode disabled: Trips from/to Home default to Personal.',
+      'success'
+    );
+  };
+
+  const handleSelectAllReasons = (enable: boolean) => {
+    const updatedConfig = {
+      ...workProfile,
+      reasons: workProfile.reasons.map(r => ({ ...r, isEnabled: enable }))
+    };
+    saveWorkProfileConfig(updatedConfig);
+    setWorkProfile(updatedConfig);
+    showNotification?.(enable ? 'All trip reasons ticked for quick select' : 'All trip reasons unticked', 'success');
+  };
+
+  const handleResetReasonsToDefault = () => {
+    const meta = WORK_PROFILES_METADATA[workProfile.profileType] || WORK_PROFILES_METADATA.disability_support;
+    const updated = switchWorkProfile(workProfile.profileType, false);
+    setWorkProfile(updated);
+    showNotification?.(`Reset reasons to standard ${meta.title} defaults`, 'success');
+  };
 
   const handleToggleMasterNotifications = async () => {
     if (!notificationStatus.supported) {
@@ -473,14 +556,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        {/* Workflow Tab Bar - Stacked Grid so all options are visible without swiping */}
+        {/* Workflow Tab Bar - Responsive Grid with all options */}
         <div className="bg-gray-50/95 border-b border-gray-200/80 p-2 shrink-0">
-          <div className="grid grid-cols-3 gap-1.5">
+          <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5">
             {/* Tab 1: Setup */}
             <button
               type="button"
               onClick={() => setActiveWorkflowTab('setup')}
-              className={`flex items-center justify-center space-x-1.5 px-2 py-2 rounded-xl text-xs font-bold transition text-center ${
+              className={`flex items-center justify-center space-x-1 px-2 py-2 rounded-xl text-xs font-bold transition text-center ${
                 activeWorkflowTab === 'setup'
                   ? 'bg-white text-indigo-700 shadow-sm border border-gray-200/80'
                   : 'text-gray-600 hover:text-gray-900 hover:bg-white/60 bg-gray-100/50'
@@ -490,77 +573,91 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <span className="truncate">1. Cars</span>
             </button>
 
-            {/* Tab 2: Automation */}
+            {/* Tab 2: Work & Reasons */}
             <button
               type="button"
-              onClick={() => setActiveWorkflowTab('automation')}
-              className={`flex items-center justify-center space-x-1.5 px-2 py-2 rounded-xl text-xs font-bold transition text-center ${
-                activeWorkflowTab === 'automation'
-                  ? 'bg-white text-indigo-700 shadow-sm border border-gray-200/80'
+              onClick={() => setActiveWorkflowTab('reasons')}
+              className={`flex items-center justify-center space-x-1 px-2 py-2 rounded-xl text-xs font-bold transition text-center ${
+                activeWorkflowTab === 'reasons'
+                  ? 'bg-white text-indigo-700 shadow-sm border border-indigo-300'
                   : 'text-gray-600 hover:text-gray-900 hover:bg-white/60 bg-gray-100/50'
               }`}
             >
-              <Zap size={14} className={activeWorkflowTab === 'automation' ? 'text-amber-500 fill-amber-500' : 'text-gray-400'} />
-              <span className="truncate">2. Auto</span>
+              <Briefcase size={14} className={activeWorkflowTab === 'reasons' ? 'text-indigo-600' : 'text-gray-400'} />
+              <span className="truncate">2. Work</span>
             </button>
 
             {/* Tab 3: Home & Work */}
             <button
               type="button"
               onClick={() => setActiveWorkflowTab('locations')}
-              className={`flex items-center justify-center space-x-1.5 px-2 py-2 rounded-xl text-xs font-bold transition text-center ${
+              className={`flex items-center justify-center space-x-1 px-2 py-2 rounded-xl text-xs font-bold transition text-center ${
                 activeWorkflowTab === 'locations'
                   ? 'bg-white text-emerald-700 shadow-sm border border-emerald-300'
                   : 'text-gray-600 hover:text-gray-900 hover:bg-white/60 bg-gray-100/50'
               }`}
             >
               <Home size={14} className={activeWorkflowTab === 'locations' ? 'text-emerald-600' : 'text-gray-400'} />
-              <span className="truncate">3. Home & Work</span>
+              <span className="truncate">3. Home</span>
             </button>
 
-            {/* Tab 4: Notifications */}
+            {/* Tab 4: Automation */}
+            <button
+              type="button"
+              onClick={() => setActiveWorkflowTab('automation')}
+              className={`flex items-center justify-center space-x-1 px-2 py-2 rounded-xl text-xs font-bold transition text-center ${
+                activeWorkflowTab === 'automation'
+                  ? 'bg-white text-indigo-700 shadow-sm border border-gray-200/80'
+                  : 'text-gray-600 hover:text-gray-900 hover:bg-white/60 bg-gray-100/50'
+              }`}
+            >
+              <Zap size={14} className={activeWorkflowTab === 'automation' ? 'text-amber-500 fill-amber-500' : 'text-gray-400'} />
+              <span className="truncate">4. Auto</span>
+            </button>
+
+            {/* Tab 5: Notifications */}
             <button
               type="button"
               onClick={() => setActiveWorkflowTab('notifications')}
-              className={`flex items-center justify-center space-x-1.5 px-2 py-2 rounded-xl text-xs font-bold transition text-center ${
+              className={`flex items-center justify-center space-x-1 px-2 py-2 rounded-xl text-xs font-bold transition text-center ${
                 activeWorkflowTab === 'notifications'
                   ? 'bg-white text-indigo-700 shadow-sm border border-gray-200/80'
                   : 'text-gray-600 hover:text-gray-900 hover:bg-white/60 bg-gray-100/50'
               }`}
             >
               <Bell size={14} className={activeWorkflowTab === 'notifications' ? 'text-indigo-600' : 'text-gray-400'} />
-              <span className="truncate">4. Alerts</span>
+              <span className="truncate">5. Alerts</span>
               {notificationStatus.enabled && (
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" />
               )}
             </button>
 
-            {/* Tab 5: Data */}
+            {/* Tab 6: Data */}
             <button
               type="button"
               onClick={() => setActiveWorkflowTab('data')}
-              className={`flex items-center justify-center space-x-1.5 px-2 py-2 rounded-xl text-xs font-bold transition text-center ${
+              className={`flex items-center justify-center space-x-1 px-2 py-2 rounded-xl text-xs font-bold transition text-center ${
                 activeWorkflowTab === 'data'
                   ? 'bg-white text-indigo-700 shadow-sm border border-gray-200/80'
                   : 'text-gray-600 hover:text-gray-900 hover:bg-white/60 bg-gray-100/50'
               }`}
             >
               <HardDrive size={14} className={activeWorkflowTab === 'data' ? 'text-emerald-600' : 'text-gray-400'} />
-              <span className="truncate">5. Backup</span>
+              <span className="truncate">6. Backup</span>
             </button>
 
-            {/* Tab 6: Guide */}
+            {/* Tab 7: Guide */}
             <button
               type="button"
               onClick={() => setActiveWorkflowTab('guide')}
-              className={`flex items-center justify-center space-x-1.5 px-2 py-2 rounded-xl text-xs font-bold transition text-center ${
+              className={`flex items-center justify-center space-x-1 px-2 py-2 rounded-xl text-xs font-bold transition text-center ${
                 activeWorkflowTab === 'guide'
                   ? 'bg-white text-indigo-700 shadow-sm border border-gray-200/80'
                   : 'text-gray-600 hover:text-gray-900 hover:bg-white/60 bg-gray-100/50'
               }`}
             >
               <BookOpen size={14} className={activeWorkflowTab === 'guide' ? 'text-blue-600' : 'text-gray-400'} />
-              <span className="truncate">6. Guide</span>
+              <span className="truncate">7. Guide</span>
             </button>
           </div>
         </div>
@@ -1026,10 +1123,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="flex justify-end pt-1">
                 <button
                   type="button"
-                  onClick={() => setActiveWorkflowTab('automation')}
+                  onClick={() => setActiveWorkflowTab('reasons')}
                   className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition flex items-center space-x-1.5 shadow-sm"
                 >
-                  <span>Next: Configure Automation</span>
+                  <span>Next: Work Profile & Trip Reasons</span>
                   <ArrowRight size={13} />
                 </button>
               </div>
@@ -1038,7 +1135,350 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           )}
 
           {/* ========================================================================= */}
-          {/* TAB 2: GPS & AUTOMATION                                                    */}
+          {/* TAB 2: WORK PROFILE & EASY-SELECT TRIP REASONS (WITH TICK BOXES)          */}
+          {/* ========================================================================= */}
+          {activeWorkflowTab === 'reasons' && (
+            <div className="space-y-6 animate-fade-in">
+
+              {/* 1. Header Banner */}
+              <div className="bg-gradient-to-r from-indigo-50 via-blue-50 to-emerald-50 border border-indigo-200/80 rounded-2xl p-4 space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center space-x-2.5">
+                    <div className="p-2.5 bg-indigo-600 text-white rounded-xl shadow-xs">
+                      <Briefcase size={18} />
+                    </div>
+                    <div>
+                      <h3 className="font-bold text-gray-900 text-sm">Work Profile & Trip Reasons</h3>
+                      <p className="text-[11px] text-gray-600">
+                        Tailored trip reasons for your profession with customizable quick-select tick boxes.
+                      </p>
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-bold bg-indigo-100 text-indigo-800 px-2.5 py-1 rounded-full border border-indigo-200 shrink-0">
+                    {WORK_PROFILES_METADATA[workProfile.profileType]?.badge || 'NDIS / Support'}
+                  </span>
+                </div>
+              </div>
+
+              {/* 2. Itinerant Worker Setting (ATO TR 95/34) */}
+              <div className={`border-2 rounded-2xl p-4 shadow-sm transition-all space-y-3 ${
+                workProfile.itinerantWorkerMode 
+                  ? 'bg-gradient-to-r from-blue-50/90 to-indigo-50/90 border-indigo-400' 
+                  : 'bg-white border-gray-200'
+              }`}>
+                <div className="flex items-start justify-between">
+                  <div className="space-y-1.5 pr-4">
+                    <div className="flex items-center space-x-2">
+                      <span className="font-bold text-sm text-gray-900">
+                        Itinerant Worker Mode
+                      </span>
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                        workProfile.itinerantWorkerMode 
+                          ? 'bg-indigo-600 text-white shadow-2xs' 
+                          : 'bg-gray-100 text-gray-600'
+                      }`}>
+                        {workProfile.itinerantWorkerMode ? 'Active: Auto-Personal Ignored' : 'Off (Default: Home = Personal)'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-gray-600 leading-normal">
+                      For mobile & itinerant workers (such as <strong>Disability Support Workers</strong>, in-home carers, traveling nurses, and mobile technicians) who travel directly between home and client residences. Under <strong>ATO Taxation Ruling TR 95/34</strong>, journeys starting from home to your first client and returning from your last client back home can be deductible business travel.
+                    </p>
+                    <div className="text-[11px] text-indigo-900 font-medium bg-white/80 p-2.5 rounded-xl border border-indigo-100 space-y-1">
+                      <p>
+                        💡 <strong>When enabled:</strong> EasyLog will <em>NOT</em> force trips beginning or ending at home to Personal. Journeys to/from participant or client sites are evaluated as claimable Business travel.
+                      </p>
+                      <p className="text-gray-500 text-[10px]">
+                        Note: Trips between home and a fixed company office/depot still remain classified as non-deductible private commute.
+                      </p>
+                    </div>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0 mt-1">
+                    <input
+                      type="checkbox"
+                      checked={!!workProfile.itinerantWorkerMode}
+                      onChange={(e) => handleToggleItinerant(e.target.checked)}
+                      className="sr-only peer"
+                    />
+                    <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
+                  </label>
+                </div>
+              </div>
+
+              {/* 3. Work Profession Selector */}
+              <div className="bg-white border border-gray-200 rounded-2xl p-4 shadow-sm space-y-3">
+                <div className="flex items-center justify-between border-b border-gray-100 pb-2.5">
+                  <div>
+                    <h4 className="font-bold text-gray-900 text-xs uppercase tracking-wider flex items-center">
+                      <Briefcase size={14} className="mr-1.5 text-indigo-600" />
+                      Select Work Type / Profession
+                    </h4>
+                    <p className="text-[11px] text-gray-500">
+                      Selecting your role populates the ATO-aligned recommended trip reasons.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                  {(Object.keys(WORK_PROFILES_METADATA) as WorkProfileType[]).map((typeKey) => {
+                    const meta = WORK_PROFILES_METADATA[typeKey];
+                    const isSelected = workProfile.profileType === typeKey;
+
+                    return (
+                      <button
+                        key={typeKey}
+                        type="button"
+                        onClick={() => handleSwitchProfile(typeKey)}
+                        className={`p-3 rounded-xl border text-left transition relative flex flex-col justify-between ${
+                          isSelected
+                            ? 'bg-indigo-50/80 border-indigo-500 ring-2 ring-indigo-500/20'
+                            : 'bg-gray-50/60 hover:bg-gray-50 border-gray-200 hover:border-gray-300'
+                        }`}
+                      >
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <span className="font-bold text-xs text-gray-900 flex items-center">
+                              {meta.title}
+                            </span>
+                            {isSelected && (
+                              <span className="flex items-center text-[10px] font-bold text-indigo-700 bg-indigo-100 px-1.5 py-0.5 rounded-md">
+                                <Check size={11} className="mr-0.5" /> Selected
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-gray-600 line-clamp-2">
+                            {meta.description}
+                          </p>
+                        </div>
+
+                        <div className="mt-2.5 flex items-center justify-between text-[10px] text-gray-500 pt-2 border-t border-gray-200/50">
+                          <span className="font-medium text-indigo-700 bg-white px-2 py-0.5 rounded-full border border-indigo-100">
+                            {meta.badge}
+                          </span>
+                          <span>{meta.reasons.length} Recommended Reasons</span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 4. Easy-Select Reasons Customizer with Tick Boxes */}
+              <div className="bg-white border border-gray-200 rounded-2xl p-4 shadow-sm space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-gray-100 pb-3">
+                  <div>
+                    <div className="flex items-center space-x-2">
+                      <CheckSquare size={16} className="text-emerald-600" />
+                      <h4 className="font-bold text-gray-900 text-xs uppercase tracking-wider">
+                        Customise Easy-Select List (Tick Boxes)
+                      </h4>
+                    </div>
+                    <p className="text-[11px] text-gray-500 mt-0.5">
+                      Tick the boxes to include each reason in your quick 1-tap chips when logging drives.
+                    </p>
+                  </div>
+
+                  {/* Summary & Quick Actions */}
+                  <div className="flex items-center space-x-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectAllReasons(true)}
+                      className="px-2.5 py-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-lg border border-emerald-200 transition"
+                    >
+                      Tick All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectAllReasons(false)}
+                      className="px-2.5 py-1 text-[11px] font-semibold text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-lg border border-gray-200 transition"
+                    >
+                      Untick All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleResetReasonsToDefault}
+                      title="Reset to role default recommended reasons"
+                      className="p-1 text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition"
+                    >
+                      <RotateCcw size={14} />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Status Counter Banner */}
+                <div className="flex items-center justify-between bg-gray-50 px-3 py-2 rounded-xl border border-gray-200 text-xs">
+                  <div className="flex items-center space-x-2">
+                    <Tag size={13} className="text-indigo-600" />
+                    <span className="text-gray-700">
+                      <strong>{workProfile.reasons.filter(r => r.isEnabled).length}</strong> of <strong>{workProfile.reasons.length}</strong> reasons active in quick select
+                    </span>
+                  </div>
+                  <span className="text-[10px] font-bold text-gray-500 uppercase tracking-wider">
+                    {Math.round((workProfile.reasons.filter(r => r.isEnabled).length / (workProfile.reasons.length || 1)) * 100)}% active
+                  </span>
+                </div>
+
+                {/* Filter Tabs */}
+                <div className="flex space-x-1.5 border-b border-gray-100 pb-2">
+                  <button
+                    type="button"
+                    onClick={() => setReasonFilter('all')}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition ${
+                      reasonFilter === 'all'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                    }`}
+                  >
+                    All ({workProfile.reasons.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReasonFilter('enabled')}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition ${
+                      reasonFilter === 'enabled'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                    }`}
+                  >
+                    Ticked Only ({workProfile.reasons.filter(r => r.isEnabled).length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReasonFilter('custom')}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition ${
+                      reasonFilter === 'custom'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                    }`}
+                  >
+                    Custom ({workProfile.reasons.filter(r => r.isCustom).length})
+                  </button>
+                </div>
+
+                {/* List of Reasons with Tick Boxes */}
+                <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1 divide-y divide-gray-100">
+                  {workProfile.reasons
+                    .filter(r => {
+                      if (reasonFilter === 'enabled') return r.isEnabled;
+                      if (reasonFilter === 'custom') return r.isCustom;
+                      return true;
+                    })
+                    .map((reason) => (
+                      <div
+                        key={reason.id}
+                        onClick={() => handleToggleReason(reason.id, reason.isEnabled)}
+                        className={`flex items-center justify-between p-2.5 rounded-xl cursor-pointer transition select-none ${
+                          reason.isEnabled
+                            ? 'bg-emerald-50/50 hover:bg-emerald-50 text-gray-900'
+                            : 'bg-gray-50/40 hover:bg-gray-100/60 text-gray-400'
+                        }`}
+                      >
+                        <div className="flex items-center space-x-3 flex-1 min-w-0 pr-2">
+                          <input
+                            type="checkbox"
+                            checked={reason.isEnabled}
+                            onChange={() => {}} // Handled by parent div onClick
+                            className="w-4 h-4 text-emerald-600 rounded border-gray-300 focus:ring-emerald-500 cursor-pointer"
+                          />
+                          <div className="truncate">
+                            <span className={`text-xs font-medium block truncate ${reason.isEnabled ? 'text-gray-900 font-semibold' : 'text-gray-500 line-through'}`}>
+                              {reason.label}
+                            </span>
+                            <span className="text-[10px] text-gray-400">
+                              {reason.category || (reason.isCustom ? 'Custom' : 'Preset')}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center space-x-2 shrink-0">
+                          {reason.isCustom && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDeleteReason(reason.id);
+                              }}
+                              className="p-1 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded transition"
+                              title="Delete custom reason"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
+                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                            reason.isEnabled
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-gray-100 text-gray-500'
+                          }`}>
+                            {reason.isEnabled ? 'Included' : 'Hidden'}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                </div>
+
+                {/* Add Custom Reason Form */}
+                <form onSubmit={handleAddCustomReason} className="pt-2 border-t border-gray-100 flex gap-2">
+                  <input
+                    type="text"
+                    value={customReasonInput}
+                    onChange={(e) => setCustomReasonInput(e.target.value)}
+                    placeholder="Add custom reason (e.g. Specialised Client Outing)..."
+                    className="flex-1 px-3 py-2 text-xs border border-gray-300 rounded-xl bg-white text-gray-900 focus:ring-2 focus:ring-indigo-500 outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!customReasonInput.trim()}
+                    className="px-3.5 py-2 bg-indigo-600 text-white rounded-xl text-xs font-bold hover:bg-indigo-700 disabled:opacity-40 transition flex items-center space-x-1 shrink-0"
+                  >
+                    <Plus size={14} />
+                    <span>Add</span>
+                  </button>
+                </form>
+              </div>
+
+              {/* 5. Live Preview of Easy-Select Chips */}
+              <div className="bg-gradient-to-r from-gray-50 to-indigo-50/30 border border-gray-200 rounded-2xl p-4 shadow-sm space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-gray-900 text-xs uppercase tracking-wider flex items-center">
+                    <Sparkles size={13} className="mr-1.5 text-indigo-600" />
+                    Trip Logger Quick-Chips Preview
+                  </span>
+                  <span className="text-[10px] text-gray-500">
+                    Appears in Trip End, Start & Editor
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5 p-3 bg-white rounded-xl border border-gray-200">
+                  {workProfile.reasons.filter(r => r.isEnabled).length === 0 ? (
+                    <span className="text-xs text-gray-400 italic">No reasons ticked. Tick at least one reason above.</span>
+                  ) : (
+                    workProfile.reasons.filter(r => r.isEnabled).map((r) => (
+                      <span
+                        key={r.id}
+                        className="px-2.5 py-1 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-lg text-xs font-medium"
+                      >
+                        {r.label}
+                      </span>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              {/* Next step teaser */}
+              <div className="flex justify-end pt-1">
+                <button
+                  type="button"
+                  onClick={() => setActiveWorkflowTab('locations')}
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition flex items-center space-x-1.5 shadow-sm"
+                >
+                  <span>Next: Configure Home & Work Locations</span>
+                  <ArrowRight size={13} />
+                </button>
+              </div>
+
+            </div>
+          )}
+
+          {/* ========================================================================= */}
+          {/* TAB 3: GPS & AUTOMATION                                                    */}
           {/* ========================================================================= */}
           {activeWorkflowTab === 'automation' && (
             <div className="space-y-5 animate-fade-in">

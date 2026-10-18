@@ -18,9 +18,15 @@ import {
   Edit3,
   ExternalLink,
   ShieldCheck,
-  FileCheck
+  FileCheck,
+  Search,
+  RotateCcw,
+  Loader2
 } from 'lucide-react';
 import { Trip } from '../types';
+import { reverseGeocode, isPlaceholderAddress } from '../services/gpsService';
+import { AddressChooserModal } from './AddressChooserModal';
+import { getStoredHomeWorkConfig, evaluateTripPurpose } from '../services/locationConfigService';
 
 interface TripVerificationModalProps {
   isOpen: boolean;
@@ -70,13 +76,115 @@ export const TripVerificationModal: React.FC<TripVerificationModalProps> = ({
   }>>({});
 
   const [deletingTripId, setDeletingTripId] = useState<string | null>(null);
+  const [relookingUpTarget, setRelookingUpTarget] = useState<string | null>(null);
+  const [addressChooserState, setAddressChooserState] = useState<{
+    isOpen: boolean;
+    trip: Trip;
+    targetType: 'start' | 'end';
+  } | null>(null);
+
+  const handleReLookupCoord = async (trip: Trip, target: 'start' | 'end') => {
+    const key = `${trip.id}-${target}`;
+    setRelookingUpTarget(key);
+    try {
+      const lat = target === 'start'
+        ? (trip.startLocation?.latitude || trip.start?.location?.latitude)
+        : (trip.endLocation?.latitude || trip.end?.location?.latitude);
+      const lon = target === 'start'
+        ? (trip.startLocation?.longitude || trip.start?.location?.longitude)
+        : (trip.endLocation?.longitude || trip.end?.location?.longitude);
+
+      if (!lat || !lon) {
+        showNotification('No GPS coordinates attached to this trip location.', 'error');
+        return;
+      }
+
+      const resolved = await reverseGeocode(lat, lon, true);
+      if (resolved && !isPlaceholderAddress(resolved) && !resolved.includes('°')) {
+        const isStart = target === 'start';
+        const updatedStartLocation = isStart
+          ? { ...(trip.startLocation || trip.start?.location || { latitude: lat, longitude: lon }), address: resolved }
+          : trip.startLocation;
+        const updatedEndLocation = !isStart
+          ? { ...(trip.endLocation || trip.end?.location || { latitude: lat, longitude: lon }), address: resolved }
+          : trip.endLocation;
+
+        const hwConfig = getStoredHomeWorkConfig();
+        const hwEval = evaluateTripPurpose(updatedStartLocation, updatedEndLocation, hwConfig);
+        let finalType = trip.tripType || 'work';
+        let finalNotes = trip.notes || '';
+        if (hwEval.isHomeTrip && hwConfig.autoDetectHomeAsPersonal && !hwConfig.itinerantWorkerMode) {
+          finalType = 'personal';
+          if (!finalNotes || finalNotes === 'General Business') {
+            finalNotes = hwEval.reason || 'Personal: Trip to/from Home';
+          }
+          setEditedTrips(prev => ({
+            ...prev,
+            [trip.id]: {
+              ...(prev[trip.id] || { clientName: trip.clientName || '', registrationNumber: trip.registrationNumber || vehicles[0] || '' }),
+              tripType: 'personal',
+              notes: finalNotes
+            }
+          }));
+        }
+
+        const updatedTrip: Trip = {
+          ...trip,
+          tripType: finalType,
+          notes: finalNotes,
+          startLocation: updatedStartLocation,
+          endLocation: updatedEndLocation,
+          start: {
+            ...trip.start,
+            location: updatedStartLocation
+          },
+          end: trip.end ? {
+            ...trip.end,
+            location: updatedEndLocation
+          } : undefined
+        };
+
+        onUpdateTrip(updatedTrip);
+        showNotification(`Resolved ${target === 'start' ? 'start' : 'destination'} address: ${resolved}`, 'success');
+      } else {
+        showNotification('Could not resolve street address from coordinates.', 'error');
+      }
+    } catch {
+      showNotification('Re-lookup failed. Check connection.', 'error');
+    } finally {
+      setRelookingUpTarget(null);
+    }
+  };
 
   if (!isOpen) return null;
 
   const getTripDraft = (trip: Trip) => {
-    return editedTrips[trip.id] || {
-      tripType: trip.tripType || 'work',
-      notes: trip.notes || '',
+    if (editedTrips[trip.id]) {
+      return editedTrips[trip.id];
+    }
+    const hwConfig = getStoredHomeWorkConfig();
+    const hwEval = evaluateTripPurpose(
+      trip.startLocation || trip.start?.location,
+      trip.endLocation || trip.end?.location,
+      hwConfig
+    );
+    let defaultType: 'work' | 'personal' = trip.tripType || 'work';
+    let defaultNotes = trip.notes || '';
+    if (hwEval.isHomeTrip && hwConfig.autoDetectHomeAsPersonal && !hwConfig.itinerantWorkerMode) {
+      defaultType = 'personal';
+      if (!defaultNotes || defaultNotes === 'General Business') {
+        defaultNotes = hwEval.reason || 'Personal: Trip to/from Home';
+      }
+    } else if (hwEval.recommendedType && !trip.tripType) {
+      defaultType = hwEval.recommendedType;
+      if (!defaultNotes && hwEval.reason) {
+        defaultNotes = hwEval.reason;
+      }
+    }
+
+    return {
+      tripType: defaultType,
+      notes: defaultNotes,
       clientName: trip.clientName || '',
       registrationNumber: trip.registrationNumber || vehicles[0] || ''
     };
@@ -271,25 +379,95 @@ export const TripVerificationModal: React.FC<TripVerificationModalProps> = ({
 
                   {/* Route & Times */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-gray-600 bg-gray-50/70 p-2.5 rounded-xl border border-gray-100">
-                    <div>
-                      <span className="text-[10px] uppercase font-bold text-gray-400 block">Departed</span>
+                    {/* Departed Box */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] uppercase font-bold text-gray-400">Departed</span>
+                        <div className="flex items-center space-x-1">
+                          <button
+                            type="button"
+                            onClick={() => setAddressChooserState({ isOpen: true, trip, targetType: 'start' })}
+                            className="text-[10px] text-indigo-600 font-bold hover:underline flex items-center"
+                          >
+                            <Search size={9} className="mr-0.5 text-indigo-600" />
+                            Choose
+                          </button>
+                          {(trip.startLocation?.latitude || trip.start?.location?.latitude) ? (
+                            <button
+                              type="button"
+                              onClick={() => handleReLookupCoord(trip, 'start')}
+                              disabled={relookingUpTarget === `${trip.id}-start`}
+                              className="text-[10px] text-indigo-600 font-bold hover:underline flex items-center ml-1"
+                              title="Re-lookup start address from GPS coordinates"
+                            >
+                              {relookingUpTarget === `${trip.id}-start` ? (
+                                <Loader2 size={9} className="animate-spin mr-0.5 text-indigo-600" />
+                              ) : (
+                                <RotateCcw size={9} className="mr-0.5 text-indigo-600" />
+                              )}
+                              Re-lookup
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
                       <div className="font-semibold text-gray-800">
                         {tripDate.toLocaleDateString(locale, { month: 'short', day: 'numeric' })} at {tripDate.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })}
                       </div>
-                      <div className="text-[10px] text-gray-500 truncate flex items-center mt-0.5">
+                      <div 
+                        onClick={() => setAddressChooserState({ isOpen: true, trip, targetType: 'start' })}
+                        className="text-[10px] truncate flex items-center mt-0.5 cursor-pointer hover:bg-gray-100 p-0.5 rounded transition"
+                        title="Tap to choose start address"
+                      >
                         <MapPin size={10} className="mr-1 text-indigo-500 shrink-0" />
-                        <span className="truncate">{trip.startLocation?.address || `Odometer: ${trip.start.value}`}</span>
+                        <span className={`truncate ${!trip.startLocation?.address || isPlaceholderAddress(trip.startLocation.address) ? 'text-amber-800 italic font-semibold' : 'text-gray-700'}`}>
+                          {trip.startLocation?.address || (trip.startLocation?.latitude ? `GPS: ${trip.startLocation.latitude.toFixed(4)}, ${trip.startLocation.longitude.toFixed(4)}` : `Odometer: ${trip.start.value}`)}
+                        </span>
                       </div>
                     </div>
 
-                    <div>
-                      <span className="text-[10px] uppercase font-bold text-gray-400 block">Arrived</span>
+                    {/* Arrived Box */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] uppercase font-bold text-gray-400">Arrived</span>
+                        <div className="flex items-center space-x-1">
+                          <button
+                            type="button"
+                            onClick={() => setAddressChooserState({ isOpen: true, trip, targetType: 'end' })}
+                            className="text-[10px] text-indigo-600 font-bold hover:underline flex items-center"
+                          >
+                            <Search size={9} className="mr-0.5 text-indigo-600" />
+                            Choose
+                          </button>
+                          {(trip.endLocation?.latitude || trip.end?.location?.latitude) ? (
+                            <button
+                              type="button"
+                              onClick={() => handleReLookupCoord(trip, 'end')}
+                              disabled={relookingUpTarget === `${trip.id}-end`}
+                              className="text-[10px] text-indigo-600 font-bold hover:underline flex items-center ml-1"
+                              title="Re-lookup destination address from GPS coordinates"
+                            >
+                              {relookingUpTarget === `${trip.id}-end` ? (
+                                <Loader2 size={9} className="animate-spin mr-0.5 text-indigo-600" />
+                              ) : (
+                                <RotateCcw size={9} className="mr-0.5 text-indigo-600" />
+                              )}
+                              Re-lookup
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
                       <div className="font-semibold text-gray-800">
                         {endDate ? `${endDate.toLocaleDateString(locale, { month: 'short', day: 'numeric' })} at ${endDate.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })}` : 'Trip End'}
                       </div>
-                      <div className="text-[10px] text-gray-500 truncate flex items-center mt-0.5">
+                      <div 
+                        onClick={() => setAddressChooserState({ isOpen: true, trip, targetType: 'end' })}
+                        className="text-[10px] truncate flex items-center mt-0.5 cursor-pointer hover:bg-gray-100 p-0.5 rounded transition"
+                        title="Tap to choose destination address"
+                      >
                         <MapPin size={10} className="mr-1 text-rose-500 shrink-0" />
-                        <span className="truncate">{trip.endLocation?.address || (trip.end ? `Odometer: ${trip.end.value}` : 'Destination')}</span>
+                        <span className={`truncate ${!trip.endLocation?.address || isPlaceholderAddress(trip.endLocation.address) ? 'text-amber-800 italic font-semibold' : 'text-gray-700'}`}>
+                          {trip.endLocation?.address || (trip.endLocation?.latitude ? `GPS: ${trip.endLocation.latitude.toFixed(4)}, ${trip.endLocation.longitude.toFixed(4)}` : (trip.end ? `Odometer: ${trip.end.value}` : 'Destination'))}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -512,6 +690,90 @@ export const TripVerificationModal: React.FC<TripVerificationModalProps> = ({
         </div>
 
       </div>
+
+      {/* Address Chooser Modal */}
+      {addressChooserState && (
+        <AddressChooserModal
+          isOpen={addressChooserState.isOpen}
+          onClose={() => setAddressChooserState(null)}
+          title={`Choose ${addressChooserState.targetType === 'start' ? 'Start' : 'Destination'} Address`}
+          targetType={addressChooserState.targetType}
+          currentAddress={
+            addressChooserState.targetType === 'start'
+              ? (addressChooserState.trip.startLocation?.address || addressChooserState.trip.start?.location?.address || '')
+              : (addressChooserState.trip.endLocation?.address || addressChooserState.trip.end?.location?.address || '')
+          }
+          coordinates={
+            addressChooserState.targetType === 'start'
+              ? (addressChooserState.trip.startLocation || addressChooserState.trip.start?.location)
+              : (addressChooserState.trip.endLocation || addressChooserState.trip.end?.location)
+          }
+          startAddress={addressChooserState.trip.startLocation?.address || addressChooserState.trip.start?.location?.address || ''}
+          endAddress={addressChooserState.trip.endLocation?.address || addressChooserState.trip.end?.location?.address || ''}
+          startCoordinates={addressChooserState.trip.startLocation || addressChooserState.trip.start?.location}
+          endCoordinates={addressChooserState.trip.endLocation || addressChooserState.trip.end?.location}
+          allTrips={unverifiedTrips}
+          onSelectAddress={(chosenAddr, newCoords, target) => {
+            const t = addressChooserState.trip;
+            const isStart = (target || addressChooserState.targetType) === 'start';
+
+            const updatedStartLocation = isStart
+              ? {
+                  ...(t.startLocation || t.start?.location || { latitude: 0, longitude: 0 }),
+                  ...(newCoords || {}),
+                  address: chosenAddr
+                }
+              : t.startLocation;
+
+            const updatedEndLocation = !isStart
+              ? {
+                  ...(t.endLocation || t.end?.location || { latitude: 0, longitude: 0 }),
+                  ...(newCoords || {}),
+                  address: chosenAddr
+                }
+              : t.endLocation;
+
+            const hwConfig = getStoredHomeWorkConfig();
+            const hwEval = evaluateTripPurpose(updatedStartLocation, updatedEndLocation, hwConfig);
+            let finalType = t.tripType || 'work';
+            let finalNotes = t.notes || '';
+            if (hwEval.isHomeTrip && hwConfig.autoDetectHomeAsPersonal && !hwConfig.itinerantWorkerMode) {
+              finalType = 'personal';
+              if (!finalNotes || finalNotes === 'General Business') {
+                finalNotes = hwEval.reason || 'Personal: Trip to/from Home';
+              }
+              setEditedTrips(prev => ({
+                ...prev,
+                [t.id]: {
+                  ...(prev[t.id] || { clientName: t.clientName || '', registrationNumber: t.registrationNumber || vehicles[0] || '' }),
+                  tripType: 'personal',
+                  notes: finalNotes
+                }
+              }));
+            }
+
+            const updatedTrip: Trip = {
+              ...t,
+              tripType: finalType,
+              notes: finalNotes,
+              startLocation: updatedStartLocation,
+              endLocation: updatedEndLocation,
+              start: {
+                ...t.start,
+                location: updatedStartLocation
+              },
+              end: t.end ? {
+                ...t.end,
+                location: updatedEndLocation
+              } : undefined
+            };
+
+            onUpdateTrip(updatedTrip);
+            showNotification(`Updated ${isStart ? 'start' : 'destination'} address!`, 'success');
+          }}
+          showNotification={showNotification}
+        />
+      )}
     </div>
   );
 };

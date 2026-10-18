@@ -1,6 +1,33 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Trip } from '../types';
-import { Calendar, Download, FileText, Briefcase, Plus, Pencil, User, XCircle, Filter, Car, Calculator, History, Navigation, MapPin, Bluetooth, Clock, FileCheck, Gauge } from 'lucide-react';
+import { 
+  Calendar, 
+  Download, 
+  FileText, 
+  Briefcase, 
+  Plus, 
+  Pencil, 
+  User, 
+  XCircle, 
+  Filter, 
+  Car, 
+  Calculator, 
+  History, 
+  Navigation, 
+  MapPin, 
+  Bluetooth, 
+  Clock, 
+  FileCheck, 
+  Gauge,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Loader2,
+  Check,
+  AlertCircle
+} from 'lucide-react';
+import { reverseGeocode, isPlaceholderAddress } from '../services/gpsService';
+import { AddressChooserModal } from './AddressChooserModal';
 
 interface TripHistoryProps {
   trips: Trip[];
@@ -21,6 +48,8 @@ interface TripHistoryProps {
   onViewMap?: (trip: Trip) => void;
   onViewAllMap?: () => void;
   onOpenVerificationQueue?: () => void;
+  onUpdateTrip?: (updatedTrip: Trip) => void;
+  showNotification?: (msg: string, type?: 'success' | 'error') => void;
 }
 
 export const TripHistory: React.FC<TripHistoryProps> = ({ 
@@ -41,9 +70,155 @@ export const TripHistory: React.FC<TripHistoryProps> = ({
   distanceUnit = 'km',
   onViewMap,
   onViewAllMap,
-  onOpenVerificationQueue
+  onOpenVerificationQueue,
+  onUpdateTrip,
+  showNotification
 }) => {
   
+  // Address selection & coordinate re-lookup state
+  const [relookingUpTripId, setRelookingUpTripId] = useState<string | null>(null);
+  const [relookingUpAll, setRelookingUpAll] = useState(false);
+  const [relookupProgress, setRelookupProgress] = useState<{ current: number; total: number } | null>(null);
+  const [addressChooserState, setAddressChooserState] = useState<{
+    isOpen: boolean;
+    trip: Trip;
+    targetType: 'start' | 'end';
+  } | null>(null);
+
+  // Trips that have GPS coordinates but are missing resolved street addresses
+  const tripsNeedingAddressLookup = useMemo(() => {
+    return trips.filter(t => {
+      const sLat = t.startLocation?.latitude || t.start?.location?.latitude;
+      const sLon = t.startLocation?.longitude || t.start?.location?.longitude;
+      const sAddr = t.startLocation?.address || t.start?.location?.address || '';
+
+      const eLat = t.endLocation?.latitude || t.end?.location?.latitude;
+      const eLon = t.endLocation?.longitude || t.end?.location?.longitude;
+      const eAddr = t.endLocation?.address || t.end?.location?.address || '';
+
+      const sNeeds = !!(sLat && sLon && (sLat !== 0 || sLon !== 0) && (!sAddr || isPlaceholderAddress(sAddr)));
+      const eNeeds = !!(eLat && eLon && (eLat !== 0 || eLon !== 0) && (!eAddr || isPlaceholderAddress(eAddr)));
+      return sNeeds || eNeeds;
+    });
+  }, [trips]);
+
+  const handleBulkReLookup = async () => {
+    if (!onUpdateTrip || tripsNeedingAddressLookup.length === 0) return;
+    setRelookingUpAll(true);
+    let resolvedCount = 0;
+
+    for (let i = 0; i < tripsNeedingAddressLookup.length; i++) {
+      const t = tripsNeedingAddressLookup[i];
+      setRelookupProgress({ current: i + 1, total: tripsNeedingAddressLookup.length });
+
+      let updated = false;
+      let newStartLocation = t.startLocation || t.start?.location;
+      let newEndLocation = t.endLocation || t.end?.location;
+
+      const sLat = t.startLocation?.latitude || t.start?.location?.latitude;
+      const sLon = t.startLocation?.longitude || t.start?.location?.longitude;
+      const sAddr = t.startLocation?.address || t.start?.location?.address || '';
+      if (sLat && sLon && (sLat !== 0 || sLon !== 0) && (!sAddr || isPlaceholderAddress(sAddr))) {
+        try {
+          const resolved = await reverseGeocode(sLat, sLon, true);
+          if (resolved && !isPlaceholderAddress(resolved) && !resolved.includes('°')) {
+            newStartLocation = { ...(newStartLocation || { latitude: sLat, longitude: sLon }), address: resolved };
+            updated = true;
+          }
+        } catch {}
+      }
+
+      const eLat = t.endLocation?.latitude || t.end?.location?.latitude;
+      const eLon = t.endLocation?.longitude || t.end?.location?.longitude;
+      const eAddr = t.endLocation?.address || t.end?.location?.address || '';
+      if (eLat && eLon && (eLat !== 0 || eLon !== 0) && (!eAddr || isPlaceholderAddress(eAddr))) {
+        try {
+          const resolved = await reverseGeocode(eLat, eLon, true);
+          if (resolved && !isPlaceholderAddress(resolved) && !resolved.includes('°')) {
+            newEndLocation = { ...(newEndLocation || { latitude: eLat, longitude: eLon }), address: resolved };
+            updated = true;
+          }
+        } catch {}
+      }
+
+      if (updated) {
+        resolvedCount++;
+        onUpdateTrip({
+          ...t,
+          startLocation: newStartLocation,
+          endLocation: newEndLocation,
+          start: {
+            ...t.start,
+            location: newStartLocation
+          },
+          end: t.end ? {
+            ...t.end,
+            location: newEndLocation
+          } : undefined
+        });
+      }
+    }
+
+    setRelookingUpAll(false);
+    setRelookupProgress(null);
+    showNotification?.(`Resolved addresses for ${resolvedCount} trips from GPS coordinates!`, 'success');
+  };
+
+  const handleSingleTripReLookup = async (trip: Trip, target: 'start' | 'end' | 'both' = 'both') => {
+    if (!onUpdateTrip) return;
+    setRelookingUpTripId(trip.id);
+    try {
+      let updated = false;
+      let newStartLocation = trip.startLocation || trip.start?.location;
+      let newEndLocation = trip.endLocation || trip.end?.location;
+
+      const sLat = trip.startLocation?.latitude || trip.start?.location?.latitude;
+      const sLon = trip.startLocation?.longitude || trip.start?.location?.longitude;
+      const sAddr = trip.startLocation?.address || trip.start?.location?.address || '';
+      if ((target === 'start' || target === 'both') && sLat && sLon && (sLat !== 0 || sLon !== 0)) {
+        const resolved = await reverseGeocode(sLat, sLon, true);
+        if (resolved && !isPlaceholderAddress(resolved) && !resolved.includes('°')) {
+          newStartLocation = { ...(newStartLocation || { latitude: sLat, longitude: sLon }), address: resolved };
+          updated = true;
+        }
+      }
+
+      const eLat = trip.endLocation?.latitude || trip.end?.location?.latitude;
+      const eLon = trip.endLocation?.longitude || trip.end?.location?.longitude;
+      const eAddr = trip.endLocation?.address || trip.end?.location?.address || '';
+      if ((target === 'end' || target === 'both') && eLat && eLon && (eLat !== 0 || eLon !== 0)) {
+        const resolved = await reverseGeocode(eLat, eLon, true);
+        if (resolved && !isPlaceholderAddress(resolved) && !resolved.includes('°')) {
+          newEndLocation = { ...(newEndLocation || { latitude: eLat, longitude: eLon }), address: resolved };
+          updated = true;
+        }
+      }
+
+      if (updated) {
+        onUpdateTrip({
+          ...trip,
+          startLocation: newStartLocation,
+          endLocation: newEndLocation,
+          start: {
+            ...trip.start,
+            location: newStartLocation
+          },
+          end: trip.end ? {
+            ...trip.end,
+            location: newEndLocation
+          } : undefined
+        });
+        showNotification?.('Re-looked up and updated address from GPS coordinates!', 'success');
+      } else {
+        showNotification?.('No street address could be resolved for these coordinates.', 'error');
+      }
+    } catch (e) {
+      showNotification?.('Re-lookup failed. Check internet connection.', 'error');
+    } finally {
+      setRelookingUpTripId(null);
+    }
+  };
+
   // Combine configured vehicles with those found in history
   const allVehicles = useMemo(() => {
     const historyVehicles = trips
@@ -77,28 +252,47 @@ export const TripHistory: React.FC<TripHistoryProps> = ({
     });
   }, [trips, filterRego, startDate, endDate]);
 
+  // Robust helper to identify any odometer calibration or baseline record
+  const isCalibrationRecord = (t: Trip) => !!t.isCalibration || 
+    t.clientName?.toLowerCase().includes('calibration') || 
+    t.clientName?.toLowerCase().includes('odometer baseline') ||
+    t.notes?.toLowerCase().includes('initial odometer baseline') ||
+    t.notes?.toLowerCase().includes('calibration baseline') ||
+    t.notes?.toLowerCase().includes('cluster alignment') ||
+    t.notes?.toLowerCase().includes('baseline calibration');
+
   // Calculate ATO Stats based on Date Range
   const stats = useMemo(() => {
-    const totalDist = dateRangeTrips.reduce((acc, t) => acc + (t.distance || 0), 0);
-    const workDist = dateRangeTrips
+    // Separate actual driving trips from calibration baseline checkpoints
+    const actualDrivingTrips = dateRangeTrips.filter(t => !isCalibrationRecord(t));
+    const calibrationTrips = dateRangeTrips.filter(t => isCalibrationRecord(t));
+
+    const totalDist = actualDrivingTrips.reduce((acc, t) => acc + (t.distance || 0), 0);
+    const workDist = actualDrivingTrips
       .filter(t => (t.tripType || 'work') === 'work')
+      .reduce((acc, t) => acc + (t.distance || 0), 0);
+    const personalDist = actualDrivingTrips
+      .filter(t => (t.tripType || 'work') === 'personal')
       .reduce((acc, t) => acc + (t.distance || 0), 0);
     
     const businessPercent = totalDist > 0 ? (workDist / totalDist) * 100 : 0;
-    const totalTrips = dateRangeTrips.length;
-    const pendingCount = dateRangeTrips.filter(t => t.verificationStatus === 'pending').length;
-    const pendingDist = dateRangeTrips
+    const totalTrips = actualDrivingTrips.length;
+    const calibrationCount = calibrationTrips.length;
+    const pendingCount = actualDrivingTrips.filter(t => t.verificationStatus === 'pending').length;
+    const pendingDist = actualDrivingTrips
       .filter(t => t.verificationStatus === 'pending')
       .reduce((acc, t) => acc + (t.distance || 0), 0);
-    const gpsCount = dateRangeTrips.filter(t => t.trackingMode === 'gps' || t.triggerSource === 'bluetooth').length;
-    const totalGpsInHistory = trips.filter(t => t.trackingMode === 'gps' || t.triggerSource === 'bluetooth').length;
-    const tripsInOtherVehicles = filterRego ? trips.filter(t => t.registrationNumber && t.registrationNumber !== filterRego).length : 0;
+    const gpsCount = actualDrivingTrips.filter(t => t.trackingMode === 'gps' || t.triggerSource === 'bluetooth').length;
+    const totalGpsInHistory = trips.filter(t => !isCalibrationRecord(t) && (t.trackingMode === 'gps' || t.triggerSource === 'bluetooth')).length;
+    const tripsInOtherVehicles = filterRego ? trips.filter(t => !isCalibrationRecord(t) && t.registrationNumber && t.registrationNumber !== filterRego).length : 0;
     
     return {
       totalDist,
       workDist,
+      personalDist,
       businessPercent,
       totalTrips,
+      calibrationCount,
       pendingCount,
       pendingDist,
       gpsCount,
@@ -222,6 +416,27 @@ export const TripHistory: React.FC<TripHistoryProps> = ({
                 Map View
               </button>
             )}
+            {tripsNeedingAddressLookup.length > 0 && onUpdateTrip && (
+              <button
+                type="button"
+                onClick={handleBulkReLookup}
+                disabled={relookingUpAll}
+                className="flex items-center text-sm text-indigo-700 hover:text-indigo-800 font-medium transition-colors bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 px-3 py-1.5 rounded-lg border border-indigo-200 shadow-xs"
+                title="Re-lookup missing addresses from saved GPS coordinates"
+              >
+                {relookingUpAll ? (
+                  <>
+                    <Loader2 size={14} className="mr-1.5 text-indigo-600 animate-spin" />
+                    <span>Resolving ({relookupProgress?.current}/{relookupProgress?.total})...</span>
+                  </>
+                ) : (
+                  <>
+                    <RotateCcw size={14} className="mr-1.5 text-indigo-600" />
+                    <span>Re-lookup Coordinates ({tripsNeedingAddressLookup.length})</span>
+                  </>
+                )}
+              </button>
+            )}
             <button 
               onClick={onAddManual}
               className="flex items-center text-sm text-gray-700 hover:text-indigo-600 font-medium transition-colors bg-white border border-gray-200 hover:border-indigo-300 px-3 py-1.5 rounded-lg shadow-sm"
@@ -299,6 +514,18 @@ export const TripHistory: React.FC<TripHistoryProps> = ({
                       Review Queue →
                     </button>
                   )}
+                </div>
+              )}
+
+              {/* Calibration Baseline Note (Kept separate from travel distance) */}
+              {stats.calibrationCount > 0 && (
+                <div className="mt-2.5 pt-2 border-t border-gray-700/60 flex items-center justify-between text-[11px] text-purple-300">
+                  <div className="flex items-center space-x-1.5">
+                    <span className="h-2 w-2 rounded-full bg-purple-400 shrink-0"></span>
+                    <span>
+                      <strong>{stats.calibrationCount} Odometer Calibration Baseline{stats.calibrationCount === 1 ? '' : 's'}</strong> recorded — kept separate from travel distance to protect business percentage.
+                    </span>
+                  </div>
                 </div>
               )}
            </div>
@@ -445,6 +672,29 @@ export const TripHistory: React.FC<TripHistoryProps> = ({
               </div>
             )}
 
+            {/* Notification if Auto-Saved GPS Trips exist outside current filter */}
+            {stats.totalGpsInHistory > 0 && stats.gpsCount === 0 && (
+              <div className="bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs text-emerald-950">
+                <div className="flex items-center space-x-1.5">
+                  <Navigation size={13} className="text-emerald-600 shrink-0" />
+                  <span>
+                    <strong>{stats.totalGpsInHistory} auto-saved GPS trip{stats.totalGpsInHistory === 1 ? '' : 's'}</strong> exist in your logbook, but {stats.totalGpsInHistory === 1 ? 'is' : 'are'} currently hidden by active date or vehicle filters.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onFilterTypeChange('gps');
+                    onFilterRegoChange('');
+                    clearDates();
+                  }}
+                  className="font-bold underline text-emerald-700 hover:text-emerald-900 self-start sm:self-auto text-[11px]"
+                >
+                  Show All Auto-Saved Trips
+                </button>
+              </div>
+            )}
+
             {/* Notification if Unverified Trips Exist */}
             {stats.pendingCount > 0 && filterType !== 'unverified' && (
               <div className="bg-amber-50/80 border border-amber-200 rounded-lg px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs text-amber-900">
@@ -520,8 +770,27 @@ export const TripHistory: React.FC<TripHistoryProps> = ({
                 • You have <strong>{stats.pendingCount}</strong> trip(s) in the Verification Queue.
               </p>
             )}
+            {stats.totalGpsInHistory > 0 && (
+              <p className="text-emerald-700 font-medium">
+                • You have <strong>{stats.totalGpsInHistory}</strong> auto-saved GPS/Bluetooth trip(s) recorded in your logbook.
+              </p>
+            )}
           </div>
           <div className="pt-2 flex flex-wrap gap-2 justify-center">
+            {stats.totalGpsInHistory > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  onFilterTypeChange('gps');
+                  onFilterRegoChange('');
+                  clearDates();
+                }}
+                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl transition shadow-xs flex items-center gap-1.5"
+              >
+                <Navigation size={13} />
+                <span>Show All {stats.totalGpsInHistory} Auto-Saved GPS Trips</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={clearAllFilters}
@@ -566,10 +835,10 @@ export const TripHistory: React.FC<TripHistoryProps> = ({
                    )}
 
                    {/* ATO Calibration Entry Badge */}
-                   {trip.isCalibration && (
+                   {isCalibrationRecord(trip) && (
                      <span
                        className="flex items-center text-[10px] font-bold text-amber-900 bg-amber-100/90 px-2 py-0.5 rounded-full border border-amber-300 shadow-2xs"
-                       title="ATO Odometer Calibration & Baseline Sync"
+                       title="ATO Odometer Calibration & Baseline Sync (Kept separate from travel distance)"
                      >
                        <Gauge size={10} className="mr-1 text-amber-700" />
                        ATO Calibration Sync
@@ -622,25 +891,227 @@ export const TripHistory: React.FC<TripHistoryProps> = ({
                   </div>
                 )}
 
-                {(trip.startLocation?.address || trip.endLocation?.address) && (
-                  <button
-                    type="button"
-                    onClick={() => onViewMap?.(trip)}
-                    className="flex items-center text-xs text-gray-500 hover:text-indigo-600 mt-1 ml-1 max-w-[260px] truncate text-left transition"
-                    title="View Route Map"
-                  >
-                    <MapPin size={11} className="mr-1 text-indigo-500 shrink-0" />
-                    <span className="truncate hover:underline">
-                      {trip.startLocation?.address || 'Start'} → {trip.endLocation?.address || 'End'}
-                    </span>
-                  </button>
-                )}
+                {/* Route Addresses / Re-lookup / Choose Address */}
+                {(() => {
+                  const sLat = trip.startLocation?.latitude || trip.start?.location?.latitude;
+                  const sLon = trip.startLocation?.longitude || trip.start?.location?.longitude;
+                  const sAddr = trip.startLocation?.address || trip.start?.location?.address || '';
+
+                  const eLat = trip.endLocation?.latitude || trip.end?.location?.latitude;
+                  const eLon = trip.endLocation?.longitude || trip.end?.location?.longitude;
+                  const eAddr = trip.endLocation?.address || trip.end?.location?.address || '';
+
+                  const hasSCoords = !!(sLat && sLon && (sLat !== 0 || sLon !== 0));
+                  const hasECoords = !!(eLat && eLon && (eLat !== 0 || eLon !== 0));
+
+                  const sIsPlaceholder = !sAddr || isPlaceholderAddress(sAddr);
+                  const eIsPlaceholder = !eAddr || isPlaceholderAddress(eAddr);
+
+                  const needsLookup = (hasSCoords && sIsPlaceholder) || (hasECoords && eIsPlaceholder);
+                  const isCurrentRelookingUp = relookingUpTripId === trip.id;
+
+                  const startDisplay = sAddr && !sIsPlaceholder ? sAddr : (hasSCoords ? `GPS: ${sLat!.toFixed(4)}, ${sLon!.toFixed(4)}` : 'No Start Address');
+                  const endDisplay = eAddr && !eIsPlaceholder ? eAddr : (hasECoords ? `GPS: ${eLat!.toFixed(4)}, ${eLon!.toFixed(4)}` : 'No Destination Address');
+
+                  return (
+                    <div className="space-y-1.5 mt-1.5 ml-0.5 text-xs">
+                      {/* Route Line with Clickable Start and End Address Links */}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {/* Start Address / Coords */}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (onUpdateTrip) {
+                              setAddressChooserState({ isOpen: true, trip, targetType: 'start' });
+                            }
+                          }}
+                          className={`flex items-center text-left px-2 py-0.5 rounded-md border transition max-w-[220px] truncate ${
+                            sIsPlaceholder
+                              ? 'bg-amber-50 hover:bg-emerald-50 text-amber-900 border-amber-300 font-semibold'
+                              : 'bg-white hover:bg-gray-50 text-gray-800 border-gray-200'
+                          }`}
+                          title={sIsPlaceholder ? 'Tap to choose or re-lookup start address' : `Start: ${sAddr} (tap to edit)`}
+                        >
+                          <span className="w-2 h-2 rounded-full bg-emerald-500 mr-1.5 shrink-0" />
+                          <span className="truncate text-[11px]">{startDisplay}</span>
+                        </button>
+
+                        <span className="text-gray-400 font-bold">→</span>
+
+                        {/* Destination Address / Coords */}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (onUpdateTrip) {
+                              setAddressChooserState({ isOpen: true, trip, targetType: 'end' });
+                            }
+                          }}
+                          className={`flex items-center text-left px-2 py-0.5 rounded-md border transition max-w-[220px] truncate ${
+                            eIsPlaceholder
+                              ? 'bg-amber-50 hover:bg-rose-50 text-amber-900 border-amber-300 font-semibold'
+                              : 'bg-white hover:bg-gray-50 text-gray-800 border-gray-200'
+                          }`}
+                          title={eIsPlaceholder ? 'Tap to choose or re-lookup destination address' : `Destination: ${eAddr} (tap to edit)`}
+                        >
+                          <span className="w-2 h-2 rounded-full bg-rose-500 mr-1.5 shrink-0" />
+                          <span className="truncate text-[11px]">{endDisplay}</span>
+                        </button>
+
+                        {/* View on Map Button */}
+                        {onViewMap && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onViewMap(trip);
+                            }}
+                            className="p-1 text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 rounded transition"
+                            title="View GPS Route on Map"
+                          >
+                            <MapPin size={13} />
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Prominent Missing Address / Coordinates Only Banner */}
+                      {onUpdateTrip && (sIsPlaceholder || eIsPlaceholder) && (
+                        <div className="bg-amber-50/80 border border-amber-200/90 rounded-xl p-2.5 text-xs space-y-1.5 animate-fade-in shadow-2xs">
+                          <div className="flex items-center justify-between">
+                            <span className="font-bold text-amber-950 flex items-center text-[10.5px]">
+                              <AlertCircle size={12} className="mr-1.5 text-amber-600 shrink-0" />
+                              {sIsPlaceholder && eIsPlaceholder
+                                ? 'No street address identified for Start & Destination'
+                                : sIsPlaceholder
+                                  ? 'Start address missing (GPS coordinates saved)'
+                                  : 'Destination address missing (GPS coordinates saved)'}
+                            </span>
+                            <span className="text-[10px] text-amber-700 font-semibold uppercase tracking-wider">
+                              Choose or Re-lookup
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            {/* Start Missing Actions */}
+                            {sIsPlaceholder && (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setAddressChooserState({ isOpen: true, trip, targetType: 'start' });
+                                  }}
+                                  className="px-2 py-0.5 bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-300 rounded-md text-[10.5px] font-bold transition flex items-center space-x-1 shadow-2xs"
+                                >
+                                  <Search size={10} className="text-emerald-600" />
+                                  <span>Choose Start</span>
+                                </button>
+
+                                {hasSCoords && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleSingleTripReLookup(trip, 'start');
+                                    }}
+                                    disabled={isCurrentRelookingUp}
+                                    className="px-2 py-0.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-md text-[10.5px] font-bold transition flex items-center space-x-1 shadow-2xs"
+                                    title={`Re-query street address from saved start coordinates (${sLat?.toFixed(4)}, ${sLon?.toFixed(4)})`}
+                                  >
+                                    {isCurrentRelookingUp ? (
+                                      <Loader2 size={10} className="animate-spin text-indigo-600" />
+                                    ) : (
+                                      <RotateCcw size={10} className="text-indigo-600" />
+                                    )}
+                                    <span>Re-lookup Start</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+
+                            {/* End Missing Actions */}
+                            {eIsPlaceholder && (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setAddressChooserState({ isOpen: true, trip, targetType: 'end' });
+                                  }}
+                                  className="px-2 py-0.5 bg-white hover:bg-rose-50 text-rose-800 border border-rose-300 rounded-md text-[10.5px] font-bold transition flex items-center space-x-1 shadow-2xs"
+                                >
+                                  <Search size={10} className="text-rose-600" />
+                                  <span>Choose Destination</span>
+                                </button>
+
+                                {hasECoords && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleSingleTripReLookup(trip, 'end');
+                                    }}
+                                    disabled={isCurrentRelookingUp}
+                                    className="px-2 py-0.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-md text-[10.5px] font-bold transition flex items-center space-x-1 shadow-2xs"
+                                    title={`Re-query street address from saved destination coordinates (${eLat?.toFixed(4)}, ${eLon?.toFixed(4)})`}
+                                  >
+                                    {isCurrentRelookingUp ? (
+                                      <Loader2 size={10} className="animate-spin text-indigo-600" />
+                                    ) : (
+                                      <RotateCcw size={10} className="text-indigo-600" />
+                                    )}
+                                    <span>Re-lookup End</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Re-lookup Both if both have coordinates */}
+                            {hasSCoords && hasECoords && sIsPlaceholder && eIsPlaceholder && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleSingleTripReLookup(trip, 'both');
+                                }}
+                                disabled={isCurrentRelookingUp}
+                                className="px-2.5 py-0.5 bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-400 text-white rounded-md text-[10.5px] font-bold transition flex items-center space-x-1 shadow-2xs ml-auto"
+                              >
+                                {isCurrentRelookingUp ? (
+                                  <Loader2 size={10} className="animate-spin" />
+                                ) : (
+                                  <RotateCcw size={10} />
+                                )}
+                                <span>Re-lookup Both Coordinates</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
               <div className="text-right">
                 <div className="flex flex-col items-end">
-                  <div className="text-xl font-bold text-indigo-600">
-                    {trip.distance?.toLocaleString()} <span className="text-sm font-normal text-gray-500">{distanceUnit}</span>
-                  </div>
+                  {isCalibrationRecord(trip) ? (
+                    <div className="flex flex-col items-end">
+                      <span className="text-xs font-bold text-purple-700 bg-purple-50 border border-purple-200 px-2.5 py-1 rounded-lg flex items-center gap-1 shadow-2xs">
+                        <Gauge size={13} className="text-purple-600" />
+                        Baseline Sync
+                      </span>
+                      <span className="text-[10.5px] text-gray-500 font-medium mt-0.5">
+                        {trip.calibrationDrift !== undefined && trip.calibrationDrift !== 0
+                          ? `Drift: ${trip.calibrationDrift > 0 ? '+' : ''}${trip.calibrationDrift} ${distanceUnit}`
+                          : '0 travel distance (Baseline)'}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="text-xl font-bold text-indigo-600">
+                      {trip.distance?.toLocaleString()} <span className="text-sm font-normal text-gray-500">{distanceUnit}</span>
+                    </div>
+                  )}
                   <div className={`flex gap-1 mt-1 ${isPending ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'} transition-opacity`}>
                     {isPending && onOpenVerificationQueue && (
                       <button
@@ -702,6 +1173,68 @@ export const TripHistory: React.FC<TripHistoryProps> = ({
         </div>
         );
       })}
+
+      {/* Address Chooser Modal */}
+      {addressChooserState && (
+        <AddressChooserModal
+          isOpen={addressChooserState.isOpen}
+          onClose={() => setAddressChooserState(null)}
+          title={`Choose ${addressChooserState.targetType === 'start' ? 'Start' : 'Destination'} Address`}
+          targetType={addressChooserState.targetType}
+          currentAddress={
+            addressChooserState.targetType === 'start'
+              ? (addressChooserState.trip.startLocation?.address || addressChooserState.trip.start?.location?.address || '')
+              : (addressChooserState.trip.endLocation?.address || addressChooserState.trip.end?.location?.address || '')
+          }
+          coordinates={
+            addressChooserState.targetType === 'start'
+              ? (addressChooserState.trip.startLocation || addressChooserState.trip.start?.location)
+              : (addressChooserState.trip.endLocation || addressChooserState.trip.end?.location)
+          }
+          startAddress={addressChooserState.trip.startLocation?.address || addressChooserState.trip.start?.location?.address || ''}
+          endAddress={addressChooserState.trip.endLocation?.address || addressChooserState.trip.end?.location?.address || ''}
+          startCoordinates={addressChooserState.trip.startLocation || addressChooserState.trip.start?.location}
+          endCoordinates={addressChooserState.trip.endLocation || addressChooserState.trip.end?.location}
+          allTrips={trips}
+          onSelectAddress={(chosenAddr, newCoords, target) => {
+            if (!onUpdateTrip) return;
+            const t = addressChooserState.trip;
+            const isStart = (target || addressChooserState.targetType) === 'start';
+
+            const updatedStartLocation = isStart
+              ? {
+                  ...(t.startLocation || t.start?.location || { latitude: 0, longitude: 0 }),
+                  ...(newCoords || {}),
+                  address: chosenAddr
+                }
+              : t.startLocation;
+
+            const updatedEndLocation = !isStart
+              ? {
+                  ...(t.endLocation || t.end?.location || { latitude: 0, longitude: 0 }),
+                  ...(newCoords || {}),
+                  address: chosenAddr
+                }
+              : t.endLocation;
+
+            onUpdateTrip({
+              ...t,
+              startLocation: updatedStartLocation,
+              endLocation: updatedEndLocation,
+              start: {
+                ...t.start,
+                location: updatedStartLocation
+              },
+              end: t.end ? {
+                ...t.end,
+                location: updatedEndLocation
+              } : undefined
+            });
+            showNotification?.(`Address updated for trip!`, 'success');
+          }}
+          showNotification={showNotification}
+        />
+      )}
     </div>
   );
 };

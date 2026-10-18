@@ -117,26 +117,99 @@ const geocodeCache = new Map<string, string>();
 
 export function isPlaceholderAddress(address?: string): boolean {
   if (!address || !address.trim()) return true;
-  const lower = address.toLowerCase();
+  const lower = address.trim().toLowerCase();
   return (
     lower.includes('locating') ||
     lower.includes('getting gps') ||
     lower.includes('acquiring') ||
     lower.includes('resolving') ||
     lower.includes('pending') ||
+    lower.includes('unknown') ||
+    lower.includes('unnamed road') ||
+    lower.includes('°') ||
     lower === 'current location' ||
-    lower === 'start location'
+    lower === 'start location' ||
+    lower === 'end location' ||
+    lower === 'destination' ||
+    lower === 'gps location' ||
+    lower === 'start coordinates logged' ||
+    lower === 'destination coordinates logged' ||
+    lower === 'current destination' ||
+    /^-?\d+(\.\d+)?,\s*-?\d+(\.\d+)?$/.test(lower)
   );
 }
 
-export async function reverseGeocode(lat: number, lon: number): Promise<string> {
+export async function reverseGeocode(lat: number, lon: number, forceFresh: boolean = false): Promise<string> {
   if ((!lat && !lon) || (lat === 0 && lon === 0)) return '';
   const cacheKey = `${lat.toFixed(4)},${lon.toFixed(4)}`;
-  if (geocodeCache.has(cacheKey)) {
-    return geocodeCache.get(cacheKey)!;
+  if (!forceFresh && geocodeCache.has(cacheKey)) {
+    const cached = geocodeCache.get(cacheKey)!;
+    if (cached && !cached.includes('°') && !isPlaceholderAddress(cached)) {
+      return cached;
+    }
+  }
+  if (forceFresh) {
+    geocodeCache.delete(cacheKey);
   }
 
-  // Strategy 1: Server-side proxy (fastest, unblocked, avoids client CORS/User-Agent policy)
+  // Strategy 0: Android Native Bridge (Uses phone's native Google Play Services Geocoder)
+  if (typeof window !== 'undefined' && (window as any).AndroidBridge?.reverseGeocode) {
+    try {
+      const nativeAddr = (window as any).AndroidBridge.reverseGeocode(lat, lon);
+      if (
+        nativeAddr &&
+        typeof nativeAddr === 'string' &&
+        nativeAddr.trim() &&
+        !isPlaceholderAddress(nativeAddr) &&
+        !nativeAddr.includes('°')
+      ) {
+        geocodeCache.set(cacheKey, nativeAddr.trim());
+        return nativeAddr.trim();
+      }
+    } catch (nativeErr) {
+      // Continue to online strategies
+    }
+  }
+
+  // Strategy 1: ArcGIS World Geocoding Service (Free, CORS-friendly, exact rooftop/street address worldwide)
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3000);
+    const arcRes = await fetch(
+      `https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/reverseGeocode?location=${lon},${lat}&f=json`,
+      { signal: controller.signal }
+    );
+    clearTimeout(timeoutId);
+
+    if (arcRes.ok) {
+      const arcData = await arcRes.json();
+      const a = arcData?.address;
+      if (a) {
+        const street = a.Address || '';
+        const neighborhood = a.Neighborhood || a.District || a.City || '';
+        const state = a.RegionAbbr || (a.Region ? a.Region.substring(0, 3).toUpperCase() : '');
+
+        let formatted = '';
+        if (street && neighborhood) {
+          formatted = state ? `${street}, ${neighborhood} ${state}` : `${street}, ${neighborhood}`;
+        } else if (a.Match_addr) {
+          const parts = a.Match_addr.split(',').map((p: string) => p.trim());
+          formatted = parts.length >= 2 ? `${parts[0]}, ${parts[1]}` : a.Match_addr;
+        } else if (street) {
+          formatted = state ? `${street}, ${state}` : street;
+        }
+
+        if (formatted && !formatted.includes('°')) {
+          geocodeCache.set(cacheKey, formatted);
+          return formatted;
+        }
+      }
+    }
+  } catch (arcErr) {
+    // Continue to server proxy
+  }
+
+  // Strategy 2: Server-side proxy (fastest, unblocked, returns rooftop/street level)
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 4000);
@@ -148,53 +221,51 @@ export async function reverseGeocode(lat: number, lon: number): Promise<string> 
         geocodeCache.set(cacheKey, data.address);
         return data.address;
       }
-      if (data.address) {
-        geocodeCache.set(cacheKey, data.address);
-        return data.address;
-      }
     }
   } catch (err) {
     // Continue to direct fallbacks
   }
 
-  // Strategy 2: Direct BigDataCloud free client reverse geocoding API
+  // Strategy 3: Photon OSM Geocoder (Direct high-speed street address)
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 2500);
+    const pRes = await fetch(`https://photon.komoot.io/reverse?lat=${lat}&lon=${lon}`, { signal: controller.signal });
+    clearTimeout(timeoutId);
+    if (pRes.ok) {
+      const pData = await pRes.json();
+      const feature = pData?.features?.[0]?.properties;
+      if (feature) {
+        const hNumber = feature.housenumber || '';
+        const street = feature.street || feature.name || '';
+        const streetPart = hNumber && street ? `${hNumber} ${street}` : (street || hNumber);
+        const cityOrDistrict = feature.district || feature.locality || feature.city || '';
+        const state = feature.state ? feature.state.substring(0, 3).toUpperCase() : '';
+
+        let formatted = '';
+        if (streetPart && cityOrDistrict) {
+          formatted = state ? `${streetPart}, ${cityOrDistrict} ${state}` : `${streetPart}, ${cityOrDistrict}`;
+        } else if (streetPart) {
+          formatted = streetPart;
+        }
+
+        if (formatted) {
+          geocodeCache.set(cacheKey, formatted);
+          return formatted;
+        }
+      }
+    }
+  } catch (photonErr) {
+    // Continue to direct Nominatim
+  }
+
+  // Strategy 3: Direct Nominatim with zoom=18 for detailed street level
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 3500);
-    const bdcRes = await fetch(
-      `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=en`,
-      { signal: controller.signal }
-    );
-    clearTimeout(timeoutId);
-    if (bdcRes.ok) {
-      const bdc = await bdcRes.json();
-      const locality = bdc.locality || bdc.city || '';
-      const principalSubdiv = bdc.principalSubdivision || '';
-      const street = bdc.localityInfo?.administrative?.[bdc.localityInfo.administrative.length - 1]?.name || '';
-
-      let formatted = '';
-      if (street && locality && street !== locality) {
-        formatted = `${street}, ${locality}`;
-      } else if (locality) {
-        formatted = principalSubdiv ? `${locality}, ${principalSubdiv}` : locality;
-      }
-
-      if (formatted) {
-        geocodeCache.set(cacheKey, formatted);
-        return formatted;
-      }
-    }
-  } catch (bdcErr) {
-    // Continue to nominatim
-  }
-
-  // Strategy 3: Direct Nominatim
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
 
     const res = await fetch(
-      `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lon}&zoom=16`,
+      `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lon}&zoom=18&addressdetails=1`,
       {
         signal: controller.signal,
         headers: {
@@ -209,20 +280,24 @@ export async function reverseGeocode(lat: number, lon: number): Promise<string> 
       const addr = data.address;
       let label = '';
       if (addr) {
-        const road = addr.road || addr.street || addr.pedestrian || addr.suburb || '';
-        const city = addr.city || addr.town || addr.village || addr.city_district || addr.county || '';
-        const state = addr.state ? addr.state.substring(0, 3).toUpperCase() : '';
-        if (road && city) {
-          label = `${road}, ${city}`;
-        } else if (road) {
-          label = road;
-        } else if (city) {
-          label = state ? `${city}, ${state}` : city;
+        const houseNumber = addr.house_number || '';
+        const road = addr.road || addr.street || addr.residential || addr.pedestrian || addr.highway || '';
+        const streetPart = houseNumber && road ? `${houseNumber} ${road}` : (road || houseNumber);
+        const suburb = addr.suburb || addr.neighbourhood || addr.city_district || addr.town || addr.village || addr.city || '';
+        const state = addr.state_code || (addr.state ? addr.state.substring(0, 3).toUpperCase() : '');
+
+        if (streetPart && suburb) {
+          label = state ? `${streetPart}, ${suburb} ${state}` : `${streetPart}, ${suburb}`;
+        } else if (streetPart) {
+          label = state ? `${streetPart}, ${state}` : streetPart;
+        } else if (suburb) {
+          label = state ? `${suburb}, ${state}` : suburb;
         }
       }
 
       if (!label && data.display_name) {
-        label = data.display_name.split(',').slice(0, 2).join(',').trim();
+        const parts = data.display_name.split(',').map((p: string) => p.trim());
+        label = parts.length >= 3 ? `${parts[0]} ${parts[1]}, ${parts[2]}` : parts.slice(0, 2).join(', ');
       }
 
       if (label) {
@@ -231,12 +306,113 @@ export async function reverseGeocode(lat: number, lon: number): Promise<string> 
       }
     }
   } catch (e) {
-    // Offline or network error
+    // Continue to BigDataCloud
+  }
+
+  // Strategy 4: Direct BigDataCloud client reverse geocoding API
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3000);
+    const bdcRes = await fetch(
+      `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=en`,
+      { signal: controller.signal }
+    );
+    clearTimeout(timeoutId);
+    if (bdcRes.ok) {
+      const bdc = await bdcRes.json();
+      const locality = bdc.locality || bdc.city || '';
+      const principalSubdiv = bdc.principalSubdivision ? bdc.principalSubdivision.substring(0, 3).toUpperCase() : '';
+
+      const roadInfo = bdc.localityInfo?.informative?.find(
+        (item: any) => item.description?.toLowerCase().includes('road') || item.description?.toLowerCase().includes('street')
+      )?.name || '';
+      const street = roadInfo || (bdc.localityInfo?.administrative?.find((item: any) => item.order >= 8)?.name || '');
+
+      let formatted = '';
+      if (street && locality && street.toLowerCase() !== locality.toLowerCase()) {
+        formatted = principalSubdiv ? `${street}, ${locality} ${principalSubdiv}` : `${street}, ${locality}`;
+      } else if (locality) {
+        formatted = principalSubdiv ? `${locality}, ${principalSubdiv}` : locality;
+      }
+
+      if (formatted) {
+        geocodeCache.set(cacheKey, formatted);
+        return formatted;
+      }
+    }
+  } catch (bdcErr) {
+    // End of online strategies
   }
 
   const fallback = `${lat.toFixed(4)}°, ${lon.toFixed(4)}°`;
-  geocodeCache.set(cacheKey, fallback);
+  if (!forceFresh) {
+    geocodeCache.set(cacheKey, fallback);
+  }
   return fallback;
+}
+
+/**
+ * Background Audio Keep-Alive for Android & Mobile In-Pocket GPS Tracking.
+ * Prevents mobile OS (Android Doze / Chrome background throttling) from suspending
+ * the JavaScript thread and killing navigator.geolocation.watchPosition when the
+ * screen turns off in the user's pocket.
+ */
+let bgKeepAliveContext: AudioContext | null = null;
+let bgKeepAliveOscillator: OscillatorNode | null = null;
+let bgKeepAliveGain: GainNode | null = null;
+
+export function startBackgroundGpsKeepAlive(): void {
+  if (typeof window === 'undefined') return;
+
+  try {
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    if (!bgKeepAliveContext || bgKeepAliveContext.state === 'closed') {
+      bgKeepAliveContext = new AudioCtx();
+    }
+
+    if (bgKeepAliveContext.state === 'suspended') {
+      bgKeepAliveContext.resume().catch(() => {});
+    }
+
+    if (!bgKeepAliveOscillator) {
+      bgKeepAliveOscillator = bgKeepAliveContext.createOscillator();
+      bgKeepAliveGain = bgKeepAliveContext.createGain();
+
+      // Inaudible 20Hz tone at near-zero volume keeps audio channel alive on Android without sound
+      bgKeepAliveOscillator.type = 'sine';
+      bgKeepAliveOscillator.frequency.setValueAtTime(20, bgKeepAliveContext.currentTime);
+      bgKeepAliveGain.gain.setValueAtTime(0.0001, bgKeepAliveContext.currentTime);
+
+      bgKeepAliveOscillator.connect(bgKeepAliveGain);
+      bgKeepAliveGain.connect(bgKeepAliveContext.destination);
+
+      bgKeepAliveOscillator.start();
+    }
+  } catch (err) {
+    console.debug('Background GPS keep-alive initialization:', err);
+  }
+}
+
+export function stopBackgroundGpsKeepAlive(): void {
+  try {
+    if (bgKeepAliveOscillator) {
+      bgKeepAliveOscillator.stop();
+      bgKeepAliveOscillator.disconnect();
+      bgKeepAliveOscillator = null;
+    }
+    if (bgKeepAliveGain) {
+      bgKeepAliveGain.disconnect();
+      bgKeepAliveGain = null;
+    }
+    if (bgKeepAliveContext && bgKeepAliveContext.state !== 'closed') {
+      bgKeepAliveContext.close().catch(() => {});
+      bgKeepAliveContext = null;
+    }
+  } catch (err) {
+    console.debug('Background GPS keep-alive stop:', err);
+  }
 }
 
 /**

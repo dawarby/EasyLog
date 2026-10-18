@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   Gauge,
@@ -14,14 +14,19 @@ import {
   History,
   Info,
   Keyboard,
-  CameraOff
+  CameraOff,
+  Loader2,
+  Upload,
+  RotateCw,
+  Eye
 } from 'lucide-react';
 import { Trip, VehicleCalibrationStatus } from '../types';
 import {
   getVehicleCalibrationStatus,
   createAtoCalibrationTrip
 } from '../services/odometerCalibrationService';
-import { OdometerScanner } from './OdometerScanner';
+import { OdometerScanner, compressImage } from './OdometerScanner';
+import { extractOdometerReading } from '../services/geminiService';
 
 interface OdometerCalibrationModalProps {
   isOpen: boolean;
@@ -50,8 +55,10 @@ export const OdometerCalibrationModal: React.FC<OdometerCalibrationModalProps> =
   const [physicalOdo, setPhysicalOdo] = useState<string>('');
   const [notes, setNotes] = useState<string>('ATO Monthly Calibration & Cluster Sync');
   const [photoUrl, setPhotoUrl] = useState<string | undefined>(undefined);
+  const [isAnalyzingPhoto, setIsAnalyzingPhoto] = useState<boolean>(false);
   const [showScanner, setShowScanner] = useState<boolean>(false);
   const [showAtoGuide, setShowAtoGuide] = useState<boolean>(false);
+  const [showPhotoZoom, setShowPhotoZoom] = useState<boolean>(false);
 
   useEffect(() => {
     if (isOpen) {
@@ -60,8 +67,10 @@ export const OdometerCalibrationModal: React.FC<OdometerCalibrationModalProps> =
       const appOdo = v ? lastKnownOdoForVehicle(v) : null;
       setPhysicalOdo(appOdo !== null ? appOdo.toString() : '');
       setPhotoUrl(undefined);
+      setIsAnalyzingPhoto(false);
       setShowScanner(false);
       setShowAtoGuide(false);
+      setShowPhotoZoom(false);
     }
   }, [isOpen, initialVehicle, vehicles]);
 
@@ -84,7 +93,7 @@ export const OdometerCalibrationModal: React.FC<OdometerCalibrationModalProps> =
       return;
     }
 
-    if (parsedPhysicalOdo < currentAppOdo) {
+    if (currentAppOdo > 0 && parsedPhysicalOdo < currentAppOdo) {
       const confirmed = window.confirm(
         `Physical reading (${parsedPhysicalOdo} ${distanceUnit}) is lower than current logbook (${currentAppOdo} ${distanceUnit}). Continue with cluster adjustment?`
       );
@@ -101,7 +110,9 @@ export const OdometerCalibrationModal: React.FC<OdometerCalibrationModalProps> =
 
     onSaveCalibrationTrip(calibrationTrip);
     showNotification?.(
-      `Odometer calibrated for ${vehicle}! Next trip begins at ${parsedPhysicalOdo.toLocaleString()} ${distanceUnit}.`,
+      currentAppOdo === 0
+        ? `Initial odometer baseline set to ${parsedPhysicalOdo.toLocaleString()} ${distanceUnit} for ${vehicle}! Kept separate from travelled distance.`
+        : `Odometer calibrated for ${vehicle}! Baseline synchronized at ${parsedPhysicalOdo.toLocaleString()} ${distanceUnit}.`,
       'success'
     );
     onClose();
@@ -112,6 +123,47 @@ export const OdometerCalibrationModal: React.FC<OdometerCalibrationModalProps> =
     setPhotoUrl(imageUrl);
     setShowScanner(false);
     showNotification?.(`Cluster scanned: ${value.toLocaleString()} ${distanceUnit}`, 'success');
+  };
+
+  const handleDirectPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setIsAnalyzingPhoto(true);
+    try {
+      const compressedDataUrl = await compressImage(file);
+      setPhotoUrl(compressedDataUrl);
+
+      showNotification?.('Analyzing dashboard cluster photo with AI...', 'success');
+
+      try {
+        const detectedReading = await extractOdometerReading(compressedDataUrl);
+        if (detectedReading !== null && detectedReading > 0) {
+          setPhysicalOdo(detectedReading.toString());
+          showNotification?.(
+            `AI detected cluster reading: ${detectedReading.toLocaleString()} ${distanceUnit}!`,
+            'success'
+          );
+        } else {
+          showNotification?.(
+            'Photo attached! Please confirm or enter the odometer reading on the keypad.',
+            'success'
+          );
+        }
+      } catch (err: any) {
+        console.warn('AI cluster extraction error:', err);
+        showNotification?.(
+          'Photo attached! Enter or verify the cluster reading below.',
+          'success'
+        );
+      }
+    } catch (err) {
+      console.error('Failed to compress camera image:', err);
+      showNotification?.('Failed to process dashboard photo.', 'error');
+    } finally {
+      setIsAnalyzingPhoto(false);
+      e.target.value = '';
+    }
   };
 
   return (
@@ -215,22 +267,68 @@ export const OdometerCalibrationModal: React.FC<OdometerCalibrationModalProps> =
             </div>
 
             {/* Input & AI Dashboard Scanner */}
-            <div className="space-y-2">
+            <div className="space-y-2.5">
               <div className="flex justify-between items-center">
                 <label className="text-xs font-bold text-gray-700 uppercase tracking-wider flex items-center gap-1.5">
                   <Keyboard size={14} className="text-amber-600" />
                   <span>Physical Dashboard Reading ({distanceUnit})</span>
                 </label>
+                {photoUrl && (
+                  <span className="text-[11px] font-semibold text-emerald-700 flex items-center gap-1">
+                    <CheckCircle2 size={12} className="text-emerald-600" />
+                    Photo Attached
+                  </span>
+                )}
+              </div>
+
+              {/* Direct Hidden File Inputs for System Camera & Gallery */}
+              <input
+                id="calib-camera-input"
+                type="file"
+                accept="image/*"
+                capture="environment"
+                className="sr-only"
+                onChange={handleDirectPhotoUpload}
+              />
+              <input
+                id="calib-gallery-input"
+                type="file"
+                accept="image/*"
+                className="sr-only"
+                onChange={handleDirectPhotoUpload}
+              />
+
+              {/* Camera Trigger Buttons Row */}
+              <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
                   onClick={() => setShowScanner(true)}
-                  className="text-xs text-indigo-600 hover:text-indigo-800 font-bold flex items-center space-x-1 py-0.5 bg-indigo-50 hover:bg-indigo-100 px-2 rounded-lg transition"
+                  className="py-3 px-3 bg-gradient-to-r from-indigo-600 via-indigo-700 to-indigo-800 hover:from-indigo-500 hover:to-indigo-700 text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-2 shadow-sm active:scale-95"
+                  title="Snap photo directly with live camera & pinch zoom"
                 >
-                  <Camera size={13} />
-                  <span>Snap Dashboard Photo</span>
+                  <Camera size={16} className="shrink-0 text-white" />
+                  <span>Snap Photo (Camera)</span>
                 </button>
+
+                <label
+                  htmlFor="calib-gallery-input"
+                  className="cursor-pointer py-3 px-3 bg-gray-100 hover:bg-gray-200 text-gray-800 border border-gray-200 rounded-xl text-xs font-bold transition flex items-center justify-center gap-2 text-center active:scale-95"
+                  title="Upload an existing photo from your device gallery"
+                >
+                  <Upload size={16} className="text-gray-600 shrink-0" />
+                  <span>Device Gallery</span>
+                </label>
               </div>
 
+              {/* AI Processing Status */}
+              {isAnalyzingPhoto && (
+                <div className="flex items-center justify-center gap-2 py-2 px-3 bg-amber-50 border border-amber-200 rounded-xl text-xs font-bold text-amber-900 animate-pulse">
+                  <Loader2 className="animate-spin text-amber-600" size={15} />
+                  <span>AI Scanning Dashboard Cluster Reading...</span>
+                </div>
+              )}
+
+              {/* Odometer Numeric Input */}
               <div className="relative">
                 <input
                   type="number"
@@ -244,34 +342,58 @@ export const OdometerCalibrationModal: React.FC<OdometerCalibrationModalProps> =
                 </span>
               </div>
 
-              <div className="flex items-center justify-between text-[11px] text-gray-500 px-1">
-                <span>
-                  {photoUrl ? (
-                    <span className="text-emerald-700 font-medium flex items-center gap-1">
-                      <CheckCircle2 size={12} className="text-emerald-600 inline" /> Photo attached
-                    </span>
-                  ) : (
-                    <span className="text-gray-500 flex items-center gap-1">
-                      <CameraOff size={12} className="text-gray-400" /> Manual keypad entry active (no camera needed)
-                    </span>
-                  )}
-                </span>
-                {photoUrl && (
-                  <button
-                    type="button"
-                    onClick={() => setPhotoUrl(undefined)}
-                    className="text-gray-400 hover:text-red-500 text-[10.5px] underline"
-                  >
-                    Remove photo
-                  </button>
-                )}
-              </div>
+              {/* Photo Attached Preview Card */}
+              {photoUrl ? (
+                <div className="bg-emerald-50/80 border border-emerald-200 rounded-2xl p-3 flex items-center justify-between gap-3 animate-fade-in">
+                  <div className="flex items-center space-x-3 overflow-hidden">
+                    <div
+                      className="relative w-14 h-14 rounded-xl overflow-hidden bg-black shrink-0 cursor-pointer border border-emerald-300 group"
+                      onClick={() => setShowPhotoZoom(true)}
+                      title="Click to enlarge photo"
+                    >
+                      <img
+                        src={photoUrl}
+                        alt="Dashboard Cluster"
+                        className="w-full h-full object-cover group-hover:scale-105 transition"
+                      />
+                      <div className="absolute inset-0 bg-black/30 flex items-center justify-center opacity-0 group-hover:opacity-100 transition">
+                        <Eye size={16} className="text-white" />
+                      </div>
+                    </div>
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="text-xs font-bold text-emerald-950 flex items-center gap-1">
+                        <CheckCircle2 size={13} className="text-emerald-600 shrink-0" />
+                        <span className="truncate">Dashboard Photo Attached</span>
+                      </div>
+                      <p className="text-[10.5px] text-emerald-800 leading-tight">
+                        Complies with ATO Section 28 substantiation guidelines.
+                      </p>
+                    </div>
+                  </div>
 
-              {photoUrl && (
-                <div className="flex items-center space-x-2 text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 p-2.5 rounded-xl">
-                  <CheckCircle2 size={16} className="shrink-0 text-emerald-600" />
-                  <span className="truncate">
-                    Dashboard photo attached as ATO substantiation evidence.
+                  <div className="flex flex-col gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowScanner(true)}
+                      className="text-[11px] font-bold text-indigo-700 hover:text-indigo-900 hover:underline flex items-center gap-1 self-end"
+                    >
+                      <RotateCw size={11} />
+                      <span>Retake</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPhotoUrl(undefined)}
+                      className="text-[11px] font-medium text-gray-400 hover:text-red-600 hover:underline self-end"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between text-[11px] text-gray-500 px-1">
+                  <span className="flex items-center gap-1">
+                    <CameraOff size={12} className="text-gray-400" />
+                    Keypad entry active — snap or upload cluster photo for ATO audit proof.
                   </span>
                 </div>
               )}
@@ -281,7 +403,9 @@ export const OdometerCalibrationModal: React.FC<OdometerCalibrationModalProps> =
             {isValidNumber && (
               <div
                 className={`p-3.5 rounded-2xl border ${
-                  drift === 0
+                  currentAppOdo === 0
+                    ? 'bg-purple-50/80 border-purple-200 text-purple-900'
+                    : drift === 0
                     ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
                     : drift > 0
                     ? 'bg-blue-50/70 border-blue-200 text-blue-900'
@@ -289,25 +413,27 @@ export const OdometerCalibrationModal: React.FC<OdometerCalibrationModalProps> =
                 }`}
               >
                 <div className="flex items-center justify-between text-xs font-bold mb-1">
-                  <span>Reconciliation Variance</span>
+                  <span>{currentAppOdo === 0 ? 'Initial Baseline Calibration' : 'Reconciliation Variance'}</span>
                   <span className="font-mono text-sm">
-                    {drift > 0 ? `+${drift}` : drift} {distanceUnit}
+                    {currentAppOdo === 0 ? `${parsedPhysicalOdo.toLocaleString()} ${distanceUnit}` : (drift > 0 ? `+${drift}` : drift) + ` ${distanceUnit}`}
                   </span>
                 </div>
                 <p className="text-[11px] leading-relaxed opacity-90">
-                  {drift === 0 && (
+                  {currentAppOdo === 0 ? (
                     <>
-                      <strong>Perfect Match:</strong> Your logbook is 100% aligned with the physical dashboard. A monthly verification record will be timestamped for your records.
+                      <strong>Starting Odometer Set:</strong> Baseline odometer calibrated to <strong>{parsedPhysicalOdo.toLocaleString()} {distanceUnit}</strong>. This baseline is kept strictly separate from actual travel distance (0 driving KMs) so your logbook business percentage remains 100% accurate.
                     </>
-                  )}
-                  {drift > 0 && (
+                  ) : drift === 0 ? (
                     <>
-                      <strong>+ {drift} {distanceUnit} gap detected:</strong> In compliance with ATO Division 28 rules, unlogged dashboard movement is safely logged as <em>Personal travel</em> so business tax deductions are never overstated.
+                      <strong>Perfect Match:</strong> Your logbook is 100% aligned with the physical dashboard. Baseline confirmed (0 driving distance added).
                     </>
-                  )}
-                  {drift < 0 && (
+                  ) : drift > 0 ? (
                     <>
-                      <strong>{drift} {distanceUnit} drift:</strong> The dashboard rolled slightly less than GPS logged (often due to underground carparks or minor GPS overshoot). Baseline will reset to exact dashboard cluster.
+                      <strong>+{drift} {distanceUnit} cluster alignment:</strong> Dashboard cluster synchronized with physical reading. Baseline aligned and kept separate from driving travel to protect business percentage.
+                    </>
+                  ) : (
+                    <>
+                      <strong>{drift} {distanceUnit} cluster alignment:</strong> Dashboard odometer adjusted to exact physical reading without altering travelled driving distance.
                     </>
                   )}
                 </p>
@@ -379,7 +505,7 @@ export const OdometerCalibrationModal: React.FC<OdometerCalibrationModalProps> =
         </div>
       </div>
 
-      {/* Camera Dashboard Scanner modal if user clicks 'Snap Dashboard Photo' */}
+      {/* Camera Dashboard Scanner modal if user clicks 'Live Scanner' */}
       {showScanner && (
         <OdometerScanner
           onCancel={() => setShowScanner(false)}
@@ -387,10 +513,37 @@ export const OdometerCalibrationModal: React.FC<OdometerCalibrationModalProps> =
           mode="end"
           title="ATO Dashboard Calibration Scan"
           autoStartCamera={true}
-          prefilledValue={currentAppOdo}
+          prefilledValue={parsedPhysicalOdo || currentAppOdo}
           vehicles={vehicles}
+          selectedVehicle={vehicle}
           distanceUnit={distanceUnit}
         />
+      )}
+
+      {/* Photo Zoom Lightbox */}
+      {showPhotoZoom && photoUrl && (
+        <div
+          className="fixed inset-0 bg-black/90 z-[80] flex flex-col items-center justify-center p-4 backdrop-blur-md animate-fade-in"
+          onClick={() => setShowPhotoZoom(false)}
+        >
+          <div className="relative max-w-xl max-h-[85vh] flex flex-col items-center">
+            <button
+              onClick={() => setShowPhotoZoom(false)}
+              className="absolute -top-10 right-0 text-white/80 hover:text-white p-1 rounded-full hover:bg-white/10 transition"
+            >
+              <X size={24} />
+            </button>
+            <img
+              src={photoUrl}
+              alt="Dashboard Cluster Zoom"
+              className="max-w-full max-h-[75vh] object-contain rounded-2xl shadow-2xl border border-white/20"
+              onClick={(e) => e.stopPropagation()}
+            />
+            <p className="text-white/80 text-xs mt-3 font-mono">
+              Vehicle {vehicle} • Cluster Reading {parsedPhysicalOdo || '---'} {distanceUnit}
+            </p>
+          </div>
+        </div>
       )}
     </>
   );
